@@ -302,7 +302,9 @@ class CardRenderer:
         draw.rounded_rectangle((pad, 30, pad + 8, 30 + 40), 4, fill=ACCENT)
         draw.text(
             (pad + 22, 51),
-            _ellipsize(draw, f"网易云点歌 · {keyword}", f_title, W - pad * 2 - 40),
+            _ellipsize(
+                draw, f"Astrbot Seio娘的音乐库 · {keyword}", f_title, W - pad * 2 - 40
+            ),
             font=f_title,
             fill=INK,
             anchor="lm",
@@ -415,7 +417,7 @@ class CardRenderer:
         elif vip == "mirror":
             tag, tag_color = f"VIP · {quality}", LIGHT_GRAY  # 非 VIP/镜像：灰框
         else:
-            tag, tag_color = f"♪ {quality}", ACCENT  # 普通歌曲：红色音质框
+            tag, tag_color = f"音质 · {quality}", ACCENT  # 普通歌曲：红色音质框
         tag = _ellipsize(draw, tag, f_tag, max_tw)
         tw = draw.textlength(tag, font=f_tag)
         draw.rounded_rectangle(
@@ -431,7 +433,7 @@ class CardRenderer:
         # 品牌角标
         draw.text(
             (W - pad, H - pad + 4),
-            "NetEase Cloud Music",
+            "Astrbot Seio娘的音乐库",
             font=f_brand,
             fill=LIGHT_GRAY,
             anchor="rs",
@@ -502,14 +504,14 @@ class CardRenderer:
         )
         draw.text(
             (pad + 6 + av_size + 14, y + 38),
-            f"来自《{song.name}》的网易云热评",
+            _ellipsize(draw, f"网易云热评 · 《{song.name}》", f_brand, 420),
             font=f_brand,
             fill=LIGHT_GRAY,
         )
         if comment.liked_count:
             draw.text(
                 (W - pad - 6, y + av_size // 2),
-                f"♥ {comment.liked_count}",
+                f"{comment.liked_count} 赞",
                 font=f_sub,
                 fill=ACCENT,
                 anchor="rm",

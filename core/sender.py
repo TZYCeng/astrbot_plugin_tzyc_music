@@ -12,11 +12,12 @@ import ntpath
 import os
 import posixpath
 import urllib.parse
+from dataclasses import dataclass
 from pathlib import Path
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
-from astrbot.api.message_components import Plain, Record
+from astrbot.api.message_components import Record
 
 from .ncm_api import PlayInfo, Song
 
@@ -92,10 +93,35 @@ def file_uri(path: str) -> str:
     return "file://" + urllib.parse.quote(posixpath.normpath(path), safe="/:")
 
 
+@dataclass(frozen=True)
+class SendPlan:
+    """同一次点歌的取流和发送共用同一份配置快照。"""
+
+    automatic: bool
+    load_mode: str
+    channels: tuple[str, ...]
+
+    @property
+    def needs_audio(self) -> bool:
+        return "voice" in self.channels or "file" in self.channels
+
+
 class SongSender:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.send_timeout = int(cfg.get("send_timeout", 20))
+
+    def plan(self) -> SendPlan:
+        mode = str(self.cfg.get("send_mode", "auto"))
+        load_mode = str(self.cfg.get("load_mode", "file"))
+        selected = mode.split("_")
+        channels = tuple(
+            channel
+            for channel in ("voice", "file", "card")
+            if (mode == "auto" or channel in selected)
+            and not (channel == "file" and load_mode == "url")
+        )
+        return SendPlan(mode == "auto", load_mode, channels)
 
     # ---------- 平台工具 ----------
 
@@ -124,10 +150,15 @@ class SongSender:
     # ---------- 语音 ----------
 
     async def _try_record(
-        self, event: AstrMessageEvent, play: PlayInfo, audio_path: str | None
+        self,
+        event: AstrMessageEvent,
+        play: PlayInfo,
+        audio_path: str | None,
+        *,
+        load_mode: str | None = None,
     ) -> None:
         """成功返回 None，失败抛异常"""
-        mode = str(self.cfg.get("load_mode", "file"))
+        mode = load_mode or str(self.cfg.get("load_mode", "file"))
         bot = self._raw_bot(event)
 
         if bot is not None:
@@ -202,110 +233,55 @@ class SongSender:
             "type": "music",
             "data": {"type": "163", "id": str(song.id)},
         }
-        await asyncio.wait_for(self._bot_send(bot, event, [seg]), timeout=15)
+        await asyncio.wait_for(
+            self._bot_send(bot, event, [seg]), timeout=self.send_timeout
+        )
 
-    # ---------- 入口：按发送模式分发 ----------
+    # ---------- 入口：按发送计划分发 ----------
 
     async def send(
         self,
         event: AstrMessageEvent,
         song: Song,
-        play: PlayInfo,
+        play: PlayInfo | None,
         audio_path: str | None,
+        *,
+        plan: SendPlan | None = None,
     ) -> str:
-        """按配置的 send_mode 发送，返回实际使用的方式描述。
-
-        auto: 语音 → 文件 → 卡片 → 链接 逐级降级
-        其他: 只发选定的方式（voice/file/card 的 _ 组合），全部失败时链接保底
-        """
-        mode = str(self.cfg.get("send_mode", "auto"))
-        if mode == "auto":
-            return await self._send_auto(event, song, play, audio_path)
-
-        parts = mode.split("_")
+        """自动模式首个成功即停，组合模式尝试全部；链接也失败时向调用方抛出。"""
+        plan = plan or self.plan()
         succeeded: list[str] = []
-        errors: list[str] = []
-
-        if "voice" in parts:
+        labels = {"voice": "语音", "file": "文件", "card": "卡片"}
+        for channel in plan.channels:
+            label = labels[channel]
             try:
-                await self._try_record(event, play, audio_path)
-                succeeded.append("语音")
-            except Exception as e:
-                errors.append(f"语音发送失败: {e}")
-                logger.warning(f"[ncm_player] 语音发送失败: {e}")
-        if "file" in parts:
-            if audio_path:
-                try:
+                if channel == "voice":
+                    if play is None:
+                        continue
+                    await self._try_record(
+                        event, play, audio_path, load_mode=plan.load_mode
+                    )
+                elif channel == "file":
+                    if play is None or not audio_path:
+                        continue
                     await self._try_file(event, song, audio_path, play.ext)
-                    succeeded.append("文件")
-                except Exception as e:
-                    errors.append(f"文件发送失败: {e}")
-                    logger.warning(f"[ncm_player] 文件发送失败: {e}")
-            else:
-                errors.append("文件发送跳过: 无本地音频（url 载入模式下不下载）")
-                logger.warning("[ncm_player] 文件发送跳过：无本地音频")
-        if "card" in parts:
-            try:
-                await self._try_card(event, song)
-                succeeded.append("卡片")
-            except Exception as e:
-                errors.append(f"卡片发送失败: {e}")
-                logger.warning(f"[ncm_player] 卡片发送失败: {e}")
+                else:
+                    # OneBot 原生音乐分享只需要歌曲 ID，不依赖本地文件或音频 URL。
+                    await self._try_card(event, song)
+            except Exception as exc:
+                logger.warning(f"[ncm_player] {label}发送失败: {type(exc).__name__}")
+                continue
+            succeeded.append(label)
+            if plan.automatic:
+                break
 
         if succeeded:
             return "+".join(succeeded)
 
-        # 全部失败 → 链接保底
-        await event.send(
-            event.chain_result(
-                [Plain(f"🎵 {song.name} - {song.artists}\n{song.page_url}")]
-            )
+        text = f"🎵 {song.name} - {song.artists}\n{song.page_url}"
+        if plan.needs_audio and play is None:
+            text = "未能获取完整音频，改发歌曲链接。\n" + text
+        await asyncio.wait_for(
+            event.send(event.plain_result(text)), timeout=self.send_timeout
         )
-        for err in errors:
-            logger.error(f"[ncm_player] {err}")
-        return "链接（所选方式均失败，已降级）"
-
-    async def _send_auto(
-        self,
-        event: AstrMessageEvent,
-        song: Song,
-        play: PlayInfo,
-        audio_path: str | None,
-    ) -> str:
-        """语音→文件→卡片→链接 逐级降级"""
-        errors: list[str] = []
-
-        # 1. 语音
-        try:
-            await self._try_record(event, play, audio_path)
-            return "语音"
-        except Exception as e:
-            errors.append(f"语音发送失败: {e}")
-            logger.warning(f"[ncm_player] 语音发送失败，降级为文件: {e}")
-
-        # 2. 文件（需要本地音频）
-        if audio_path:
-            try:
-                await self._try_file(event, song, audio_path, play.ext)
-                return "文件"
-            except Exception as e:
-                errors.append(f"文件发送失败: {e}")
-                logger.warning(f"[ncm_player] 文件发送失败，降级为卡片: {e}")
-
-        # 3. 音乐卡片
-        try:
-            await self._try_card(event, song)
-            return "卡片"
-        except Exception as e:
-            errors.append(f"卡片发送失败: {e}")
-            logger.warning(f"[ncm_player] 卡片发送失败，降级为链接: {e}")
-
-        # 4. 纯文本链接（保底，必定可达）
-        await event.send(
-            event.chain_result(
-                [Plain(f"🎵 {song.name} - {song.artists}\n{song.page_url}")]
-            )
-        )
-        for err in errors:
-            logger.error(f"[ncm_player] {err}")
         return "链接"

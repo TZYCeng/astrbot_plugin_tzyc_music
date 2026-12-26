@@ -145,6 +145,10 @@ class Comment:
 _LRC_TAG = re.compile(r"\[[^\]]*\]")
 
 
+class SearchError(RuntimeError):
+    """搜索服务不可用或返回了不可用的业务响应。"""
+
+
 class NetEaseAPI:
     SEARCH_URL = "https://music.163.com/api/search/get/web"
     DETAIL_URL = "https://music.163.com/api/song/detail/"
@@ -258,7 +262,10 @@ class NetEaseAPI:
             params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
             headers=self._auth_headers(value),
             proxy=self._proxy_for(url),
+            allow_redirects=False,
         ) as resp:
+            if 300 <= resp.status < 400:
+                raise RuntimeError("认证 API 拒绝重定向")
             resp.raise_for_status()
             result = await resp.json(content_type=None)
             if not isinstance(result, dict):
@@ -270,34 +277,86 @@ class NetEaseAPI:
     ):
         headers = self._auth_headers(cookie) if auth else None
         async with self.session.get(
-            url, proxy=self._proxy_for(url), headers=headers, **kwargs
+            url,
+            proxy=self._proxy_for(url),
+            headers=headers,
+            allow_redirects=not auth,
+            **kwargs,
         ) as resp:
+            if auth and 300 <= resp.status < 400:
+                raise RuntimeError("认证 API 拒绝重定向")
             resp.raise_for_status()
             return await resp.json(content_type=None)
 
     # ---------- 搜索 / 详情 ----------
 
     async def search(self, keyword: str, limit: int = 5) -> list[Song]:
-        """搜索歌曲，并批量补全封面、专辑信息"""
-        async with self.session.post(
-            self.SEARCH_URL,
-            data={"s": keyword, "type": 1, "limit": limit, "offset": 0},
-            proxy=self.proxy,
-        ) as resp:
-            resp.raise_for_status()
-            result = await resp.json(content_type=None)
+        """搜索歌曲，并批量补全封面、专辑信息。
 
-        raw_songs = (result.get("result") or {}).get("songs") or []
-        songs = [
-            Song(
-                id=s["id"],
-                name=s.get("name", "未知歌曲"),
-                artists="、".join(a.get("name", "") for a in s.get("artists", [])),
-                album=(s.get("album") or {}).get("name", ""),
-                duration=s.get("duration", 0),
+        空歌曲列表是正常的“无结果”；HTTP、业务码和响应结构错误统一抛出
+        ``SearchError``，避免调用层把上游故障误报成没有这首歌。
+        """
+        try:
+            async with self.session.post(
+                self.SEARCH_URL,
+                data={"s": keyword, "type": 1, "limit": limit, "offset": 0},
+                proxy=self._proxy_for(self.SEARCH_URL),
+                allow_redirects=False,
+            ) as resp:
+                if 300 <= resp.status < 400:
+                    raise SearchError("搜索接口拒绝重定向")
+                resp.raise_for_status()
+                result = await resp.json(content_type=None)
+        except SearchError:
+            raise
+        except Exception:
+            raise SearchError("搜索请求失败") from None
+
+        if not isinstance(result, dict):
+            raise SearchError("搜索响应格式错误")
+        code = result.get("code")
+        if code is not None:
+            try:
+                code_value = int(code)
+            except (TypeError, ValueError):
+                raise SearchError("搜索响应业务码无效") from None
+            if code_value != 200:
+                raise SearchError(f"搜索接口返回业务错误(code={code_value})")
+        result_data = result.get("result")
+        if not isinstance(result_data, dict):
+            raise SearchError("搜索响应缺少歌曲列表")
+        if "songs" not in result_data:
+            song_count = result_data.get("songCount")
+            if isinstance(song_count, int) and song_count == 0:
+                return []
+            raise SearchError("搜索响应缺少歌曲列表")
+        raw_songs = result_data["songs"]
+        if not isinstance(raw_songs, list):
+            raise SearchError("搜索响应歌曲列表格式错误")
+        songs = []
+        for raw in raw_songs[:limit]:
+            if not isinstance(raw, dict) or not isinstance(raw.get("id"), int):
+                raise SearchError("搜索响应歌曲条目格式错误")
+            artists = raw.get("artists", [])
+            if not isinstance(artists, list):
+                raise SearchError("搜索响应歌手字段格式错误")
+            songs.append(
+                Song(
+                    id=raw["id"],
+                    name=str(raw.get("name") or "未知歌曲"),
+                    artists="、".join(
+                        str(artist.get("name") or "")
+                        for artist in artists
+                        if isinstance(artist, dict)
+                    ),
+                    album=(raw.get("album") or {}).get("name", "")
+                    if isinstance(raw.get("album") or {}, dict)
+                    else "",
+                    duration=raw.get("duration", 0)
+                    if isinstance(raw.get("duration", 0), int)
+                    else 0,
+                )
             )
-            for s in raw_songs[:limit]
-        ]
         if not songs:
             return []
 
@@ -308,6 +367,7 @@ class NetEaseAPI:
             pic_map = {
                 d["id"]: (d.get("album") or {}).get("picUrl", "")
                 for d in detail.get("songs", [])
+                if isinstance(d, dict) and isinstance(d.get("id"), int)
             }
             for s in songs:
                 s.pic_url = pic_map.get(s.id, "")
@@ -547,7 +607,10 @@ class NetEaseAPI:
             headers=self._auth_headers(""),
             json={"key": key, "cookie": {}},
             params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
+            allow_redirects=False,
         ) as resp:
+            if 300 <= resp.status < 400:
+                raise RuntimeError("扫码接口拒绝重定向")
             resp.raise_for_status()
             result = await resp.json(content_type=None)
             code = int(result.get("code", 0))
@@ -591,7 +654,10 @@ class NetEaseAPI:
                     "cookie": {},
                 },
                 params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
+                allow_redirects=False,
             ) as resp:
+                if 300 <= resp.status < 400:
+                    raise ValueError("验证码接口拒绝重定向")
                 resp.raise_for_status()
                 result = await resp.json(content_type=None)
                 if result.get("code") != 200:
@@ -639,8 +705,11 @@ class NetEaseAPI:
             reason = "bad_code"
         elif account.get("anonimous") or account.get("anonymous"):
             reason = "guest"
-        elif not uid:
+        elif "account" in data and data["account"] is None:
             reason = "no_account"
+        elif not uid:
+            # account: null 明确表示未登录；缺失或残缺的账号对象不是拒绝凭据。
+            raise ValueError("账号接口缺少账号状态")
         elif profile_uid and uid != profile_uid:
             reason = "mismatch"
         if reason:
@@ -715,13 +784,15 @@ class NetEaseAPI:
                 )
                 return False
             sources = tuple(self.api_sources) or (("官方网页", ""),)
-            checked, errors = [], []
+            checked, errors, rejected = [], [], []
             for service, base in sources:
                 try:
                     state = await self._probe_account(cookie, service, base)
                     checked.append(state)
                     if state.login_valid:
                         break
+                    if state.login_valid is False:
+                        rejected.append(state)
                 except Exception as exc:
                     errors.append(f"{service}: {type(exc).__name__}")
             if generation != self._generation:
@@ -729,9 +800,23 @@ class NetEaseAPI:
             valid = next((state for state in checked if state.login_valid), None)
             if valid:
                 state = valid
+            elif rejected:
+                # 明确的 301/401、游客或 UID 冲突不能被另一服务的网络错误
+                # 掩盖；只有“全部服务不可达”才沿用上次成功快照。
+                state = rejected[-1]
+                if errors:
+                    state = replace(
+                        state,
+                        error="明确拒绝；其他服务不可达(" + "; ".join(errors) + ")",
+                    )
             elif errors:
+                # 网络异常不是凭据失效证据。保留旧身份，但以 reason=stale
+                # 标记诊断结果过期，避免把旧快照误当作本次成功复核。
                 state = replace(
-                    previous, error="；".join(errors), checked_at=time.monotonic()
+                    previous,
+                    reason="stale",
+                    error="复核暂不可用；沿用上次状态(" + "; ".join(errors) + ")",
+                    checked_at=time.monotonic(),
                 )
             else:
                 state = checked[-1]
@@ -755,9 +840,41 @@ class NetEaseAPI:
             ) as resp:
                 resp.raise_for_status()
                 self._check_audio_type(resp)
-                return bool(await resp.content.read(1024))
+                sample = await resp.content.read(1024)
+                if self._looks_like_error_body(sample):
+                    raise ValueError("音频响应正文是错误页")
+                return bool(sample)
         except Exception:
             return False
+
+    @staticmethod
+    def _looks_like_error_body(sample: bytes) -> bool:
+        """识别明显的 HTML/JSON/文本错误页，不误伤普通音频测试样本。"""
+        stripped = sample.lstrip()
+        lowered = stripped[:256].lower()
+        if not stripped:
+            return False
+        if lowered.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+            return True
+        if lowered[:1] in (b"{", b"["):
+            try:
+                json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+            else:
+                return True
+        if b"\x00" not in stripped[:256] and lowered.startswith(
+            (
+                b"error",
+                b"not found",
+                b"unauthorized",
+                b"forbidden",
+                b"bad gateway",
+                b"service unavailable",
+            )
+        ):
+            return True
+        return False
 
     @staticmethod
     def _check_audio_type(resp):
@@ -797,17 +914,47 @@ class NetEaseAPI:
                 ) as resp:
                     resp.raise_for_status()
                     self._check_audio_type(resp)
+                    expected_length = None
+                    if resp.status == 206:
+                        match = re.fullmatch(
+                            r"bytes (\d+)-(\d+)/(\d+)",
+                            resp.headers.get("Content-Range", ""),
+                            flags=re.IGNORECASE,
+                        )
+                        if (
+                            not match
+                            or int(match[1]) != 0
+                            or int(match[2]) + 1 != int(match[3])
+                        ):
+                            raise ValueError("音频响应仅包含部分内容")
+                        expected_length = int(match[3])
                     length = resp.content_length or 0
-                    if length and length > limit:
+                    encoded = bool(resp.headers.get("Content-Encoding"))
+                    if expected_length and not encoded and expected_length > limit:
+                        raise ValueError(
+                            f"文件 {expected_length / 1024 / 1024:.1f}MB 超过上限 {max_mb}MB"
+                        )
+                    if length and not encoded and length > limit:
                         raise ValueError(
                             f"文件 {length / 1024 / 1024:.1f}MB 超过上限 {max_mb}MB"
                         )
+                    first = await resp.content.read(4096)
+                    if self._looks_like_error_body(first):
+                        raise ValueError("音频响应正文是错误页")
+                    if len(first) > limit:
+                        raise ValueError(f"文件超过下载上限 {max_mb}MB")
                     with open(dest, "wb") as f:
+                        written = len(first)
+                        f.write(first)
                         async for chunk in resp.content.iter_chunked(65536):
                             written += len(chunk)
                             if written > limit:
                                 raise ValueError(f"文件超过下载上限 {max_mb}MB")
                             f.write(chunk)
+                    if expected_length and not encoded and written != expected_length:
+                        raise ValueError("音频响应长度与 Content-Range 不一致")
+                    if length and not encoded and written != length:
+                        raise ValueError("音频响应长度与 Content-Length 不一致")
                 if not written:
                     raise ValueError("音频响应为空")
                 return written

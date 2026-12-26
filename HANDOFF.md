@@ -1,6 +1,8 @@
-# 网易云点歌插件 · 开发交接文档
+# Astrbot Seio娘的音乐库 · 开发交接
 
-> 当前仓库：[astrbot_plugin_tzyc_music](https://github.com/TZYCeng/astrbot_plugin_tzyc_music)（AstrBot 插件，MIT）。v1.5.2 是可用的迁移过渡版，内部插件标识仍为 `astrbot_plugin_ncm_player`；下文 v1.5.1 及更早内容为历史记录。寒假重构计划见 [README](README.md)，问题请提交到[新仓库 Issues](https://github.com/TZYCeng/astrbot_plugin_tzyc_music/issues)。
+> **当前版本 v1.5.3（2026-12-26）**：名称、Logo 和文档已更新，内部插件 ID、配置与数据目录保持兼容。点歌改为用户级选单，登录和诊断限管理员私聊，原生分享卡不再依赖音频。当前行为与验收方式请先看 [README](README.md)、[更新日志](CHANGELOG.md) 和 [部署说明](docs/CONFIGURATION.md)。后续涉及工程师插画、署名及缩略图的变更请遵循 [图片规范](code_engineer/README.md)。下方全部为 v1.5.2 及更早的历史记录，未完成项以现行代码和测试为准。
+
+> 当前仓库：[astrbot_plugin_tzyc_music](https://github.com/TZYCeng/astrbot_plugin_tzyc_music)（AstrBot 插件，自 v1.5.3 起采用 [MITNC-1.0](LICENSE)）。v1.5.2 为迁移过渡版，内部插件标识仍为 `astrbot_plugin_ncm_player`；下文 v1.5.1 及更早内容为历史记录。使用方法见 [README](README.md)，问题请提交到[新仓库 Issues](https://github.com/TZYCeng/astrbot_plugin_tzyc_music/issues)。
 > 交接对象：后续接手维护/二次开发的开发者
 > 文档基于代码快照：`5811d6a fix: repair login and add resilient API lifecycle (v1.5.0)`（2026-10-09）
 > 文档编写日期：2026-10-25

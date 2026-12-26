@@ -31,7 +31,7 @@
     },
     "ncm_api_log_output": {
         "description": "转发 API 输出到 AstrBot 日志",
-        "hint": "默认关闭。开启后将内置 API 的 stdout/stderr 经常见敏感字段脱敏后转发到 AstrBot；启动失败可用 /网易云诊断 查看近期输出。修改后重载插件",
+        "hint": "默认关闭。开启后将内置 API 的 stdout/stderr 经常见敏感字段脱敏后转发到 AstrBot；启动失败时管理员可私聊发送 /网易云诊断 查看近期输出。修改后重载插件",
         "type": "bool",
         "default": false
     },
@@ -61,7 +61,7 @@
     },
     "ncm_web_cookie": {
         "description": "网易云网页 Cookie",
-        "hint": "从已登录的 music.163.com 网页请求中复制完整 Cookie，需包含 MUSIC_U。仅填 Cookie 内容；不要公开或发到群聊。与扫码账号独立保存",
+        "hint": "从已登录的 music.163.com 网页复制含 MUSIC_U 的 Cookie，仅在可信部署使用。账号复核和取流可能将其交给已启用的内置或外部 API；请勿使用不可信的公共 API，也不要把 Cookie 发到聊天或日志。",
         "type": "string",
         "default": ""
     },
@@ -73,7 +73,7 @@
     },
     "ncm_outer_enabled": {
         "description": "启用网易云官方外链音源",
-        "hint": "独立控制最后一级音频外链兜底。全部音源关闭或失败时仍返回歌曲网页链接",
+        "hint": "独立控制最后一级官方音频外链。所有音频来源关闭或失败时，auto 和包含 card 的方式仍会尝试分享原生音乐卡，最后以歌曲网页链接保底",
         "type": "bool",
         "default": true
     },
@@ -121,7 +121,7 @@
     },
     "send_mode": {
         "description": "发送方式组合",
-        "hint": "auto=语音优先失败自动降级；voice/file/card=只发对应方式；voice_card、voice_file、file_card、voice_file_card=多种一起发。全部失败时以链接保底",
+        "hint": "auto 优先语音，可降级为文件、音乐卡、链接。card 仅凭歌曲 ID 分享原生音乐卡，不取流、不下载，和下方的播放封面图不同。voice/file 及下划线组合按需发送；url 载入模式不支持文件上传。",
         "type": "string",
         "options": [
             "auto",

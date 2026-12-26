@@ -1,6 +1,7 @@
 name: astrbot_plugin_ncm_player
-display_name: TZYC 点歌（网易云）
-desc: 网易云点歌的迁移过渡版，保留登录、多级音源回退、内置 API 和跨系统发送；后续重构将在本仓库进行
-version: v1.5.2
+display_name: Astrbot Seio娘的音乐库
+desc: 在聊天里搜歌、选歌、分享音乐。支持网易云音乐、语音与文件投递、原生音乐卡、CD 风格歌单、热评和歌词，可选内置或自部署 API。
+short_desc: 把歌名发给 Seio娘，选一首歌分享给大家。
+version: v1.5.3
 author: TZYCENG
 repo: https://github.com/TZYCeng/astrbot_plugin_tzyc_music
