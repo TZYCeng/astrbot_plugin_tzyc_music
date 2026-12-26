@@ -19,7 +19,13 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import Record
 
+from .errors import error_code
 from .ncm_api import PlayInfo, Song
+from .runtime import current_trace, setting
+
+
+def _encode_audio(path: Path) -> str:
+    return "base64://" + base64.b64encode(path.read_bytes()).decode("ascii")
 
 
 def _windows_path(path: str) -> bool:
@@ -109,7 +115,7 @@ class SendPlan:
 class SongSender:
     def __init__(self, cfg: dict):
         self.cfg = cfg
-        self.send_timeout = int(cfg.get("send_timeout", 20))
+        self.send_timeout = setting(cfg, "send_timeout", 20, 1, 1800)
 
     def plan(self) -> SendPlan:
         mode = str(self.cfg.get("send_mode", "auto"))
@@ -167,8 +173,7 @@ class SongSender:
             elif mode == "base64":
                 if not audio_path:
                     raise RuntimeError("base64 模式需要本地文件，但音频未下载")
-                b64 = base64.b64encode(Path(audio_path).read_bytes()).decode()
-                file_field = f"base64://{b64}"
+                file_field = await asyncio.to_thread(_encode_audio, Path(audio_path))
             else:  # file
                 if not audio_path:
                     raise RuntimeError("本地路径模式需要本地文件，但音频未下载")
@@ -178,7 +183,6 @@ class SongSender:
                     str(self.cfg.get("guest_path_style", "")),
                 )
                 file_field = file_uri(guest)
-                logger.debug(f"[ncm_player] 语音本地引用: {file_field}")
             seg = {"type": "record", "data": {"file": file_field}}
             await asyncio.wait_for(
                 self._bot_send(bot, event, [seg]), timeout=self.send_timeout
@@ -269,7 +273,9 @@ class SongSender:
                     # OneBot 原生音乐分享只需要歌曲 ID，不依赖本地文件或音频 URL。
                     await self._try_card(event, song)
             except Exception as exc:
-                logger.warning(f"[ncm_player] {label}发送失败: {type(exc).__name__}")
+                code = error_code(exc)
+                current_trace().code = code
+                logger.warning(f"[ncm_player] {label}发送失败 code={code}")
                 continue
             succeeded.append(label)
             if plan.automatic:

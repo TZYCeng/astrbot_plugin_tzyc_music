@@ -15,6 +15,8 @@ from .support import (
     account_payload,
     api_module,
     auth,
+    ephemeral_key_file,
+    fake_cookie,
     main_module,
     serve,
 )
@@ -26,6 +28,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tmp.cleanup)
         self.data = Path(self.tmp.name)
         self.cfg = Config(
+            ncm_cookie_key_file=ephemeral_key_file(self.data),
             ncm_api_external_enabled=True,
             ncm_api_base="http://external.invalid",
             ncm_web_enabled=False,
@@ -55,7 +58,7 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         server.runtime_dir.mkdir(parents=True)
         (server.runtime_dir / "anonymous_token").write_text("owned cache")
         (server.dir / "executable").write_text("owned binary")
-        self.plugin.cookie_file.write_text("MUSIC_U=preserved")
+        self.plugin.cookie_file.write_bytes(b"unrelated fixture")
         self.cfg["ncm_api_embedded"] = True
         with patch.object(self.plugin, "_probe_accounts", new_callable=AsyncMock):
             message = await self.plugin._manage_api(False)
@@ -170,28 +173,36 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"code": 200, "data": {}})
 
         async with serve(handler) as base:
-            raw = "__csrf=a; Path=/;MUSIC_U=user==; Max-Age=42"
+            raw = (
+                fake_cookie("a", "__csrf")
+                + "; Path=/;"
+                + fake_cookie("user==")
+                + "; Max-Age=42"
+            )
             candidate = api_module.NetEaseAPI(ncm_api_base=base, cookie=raw)
             self.addAsyncCleanup(candidate.close)
             result = await self.plugin._save_login(raw, candidate, 0, "扫码")
-            self.assertIn("UID correct", result)
+            self.assertIn("登录成功", result)
+            self.assertNotIn("UID", result)
             self.assertEqual(
-                self.plugin.cookie_file.read_text(), "__csrf=a; MUSIC_U=user=="
+                self.plugin.login_store.load(),
+                auth.Cookie(fake_cookie("a", "__csrf") + "; " + fake_cookie("user==")),
             )
             self.assertEqual(self.plugin.api.account.uid, "correct")
             self.plugin._login_generation += 1
-            candidate.set_cookie("MUSIC_U=other")
+            candidate.set_cookie(fake_cookie("other"))
             result = await self.plugin._save_login(
-                "MUSIC_U=other", candidate, 0, "扫码"
+                fake_cookie("other"), candidate, 0, "扫码"
             )
             self.assertIn("取消", result)
             self.assertEqual(
-                self.plugin.cookie_file.read_text(), "__csrf=a; MUSIC_U=user=="
+                self.plugin.login_store.load(),
+                auth.Cookie(fake_cookie("a", "__csrf") + "; " + fake_cookie("user==")),
             )
 
-    async def test_diagnostic_reports_identity_without_cookie_values(self):
+    async def test_diagnostic_omits_identity_and_cookie_values(self):
         self.plugin.api.set_api_sources([])
-        self.plugin.api.set_cookie("MUSIC_U=private-token")
+        self.plugin.api.set_cookie(fake_cookie("private-token"))
         self.plugin.api.account = auth.AccountState(
             login_valid=True,
             uid="1001",
@@ -202,8 +213,8 @@ class PluginTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.plugin, "_probe_accounts", new_callable=AsyncMock):
             messages = [text async for text in self.plugin.cmd_diagnose(Event())]
         report = "\n".join(messages)
-        self.assertIn("1001", report)
-        self.assertIn("测试昵称", report)
+        for field in ("nickname", "user_name"):
+            self.assertNotIn(getattr(self.plugin.api.account, field), report)
         self.assertNotIn("private-token", report)
         self.assertNotIn("13800000000", report)
 

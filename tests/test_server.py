@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from aiohttp import web
 
-from .support import serve, server_module
+from .support import fake_cookie, serve, server_module
 
 EmbeddedNcmServer = server_module.EmbeddedNcmServer
 
@@ -110,11 +110,11 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_start_env_logs_and_remove_only_owned_files(self):
         saved = self.data / "ncm_cookie.txt"
-        saved.write_text("MUSIC_U=preserve")
+        saved.write_text("unrelated fixture")
         self.server.dir.mkdir()
         self.server.bin_path.write_bytes(b"test")
         stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
-        stdout.feed_data(b"startup message\nMUSIC_U=secret\n")
+        stdout.feed_data(("startup message\n" + fake_cookie("secret") + "\n").encode())
         stdout.feed_eof()
         stderr.feed_eof()
         process = SimpleNamespace(returncode=None, stdout=stdout, stderr=stderr)
@@ -152,7 +152,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             await self.server.remove()
             self.assertEqual(process.returncode, 0)
             self.assertFalse(self.server.dir.exists())
-            self.assertEqual(saved.read_text(), "MUSIC_U=preserve")
+            self.assertEqual(saved.read_text(), "unrelated fixture")
 
     async def test_port_conflict_does_not_download_or_stop_other_server(self):
         async def handler(request):
@@ -195,6 +195,6 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.server._log_line(b"service started")
             log.assert_not_called()
             self.server.log_output = True
-            self.server._log_line(b"Cookie: MUSIC_U=secret")
+            self.server._log_line(("Cookie: " + fake_cookie("secret")).encode())
             self.assertEqual(log.call_count, 1)
             self.assertNotIn("secret", str(log.call_args))

@@ -1,7 +1,6 @@
 """网易云请求、独立账号快照及可继续迭代的多级音源链路。"""
 
 import asyncio
-import ipaddress
 import json
 import re
 import time
@@ -9,17 +8,20 @@ import uuid
 from dataclasses import dataclass, field, replace
 from urllib.parse import urlsplit
 
-import aiohttp
 from astrbot.api import logger
 
 from .auth import (
     AccountState,
+    Cookie,
+    LoginValue,
     has_music_u,
     membership_status,
     normalize_cookie,
     parse_cookie,
     response_cookie,
 )
+from .errors import ERROR_CODES, RequestError, ResponseError, SearchError, error_code
+from .http import HttpClient, download_timeout, public_endpoint
 
 # 音质档位 -> (显示名, 官方接口码率, ncm_api level)
 QUALITY_LEVELS: dict[str, tuple[str, int, str]] = {
@@ -57,7 +59,7 @@ class Song:
     artists: str
     album: str = ""
     duration: int = 0  # 毫秒
-    pic_url: str = ""
+    pic_url: str = field(default="", repr=False)
 
     @property
     def duration_str(self) -> str:
@@ -71,7 +73,7 @@ class Song:
 
 @dataclass
 class PlayInfo:
-    url: str
+    url: str = field(repr=False)
     br: int = 0  # 实际码率，0 表示未知
     size: int = 0  # 字节，0 表示未知
     ext: str = "mp3"
@@ -88,9 +90,9 @@ class PlayInfo:
     def source_label(self) -> str:
         if self.source == "ncm":
             account = "网页 Cookie" if self.credential == "web" else "API 账号"
-            return f"{self.service} / {account}"
+            return f"{_service_label(self.service)} / {account}"
         return {"web": "官方网页", "meting": "Meting 镜像", "outer": "官方外链"}.get(
-            self.source, self.source
+            self.source, "音源"
         )
 
     @property
@@ -116,6 +118,26 @@ class PlayInfo:
         return "在线"
 
 
+# 诊断和回退摘要可能直接显示在聊天中，不能把服务地址或原始异常当作标签。
+def _service_label(name: str) -> str:
+    return name if name in _SERVICE_NAMES else "API"
+
+
+_SERVICE_NAMES = {"内置 API", "外部 API", "内置", "外部", "官方网页", "API"}
+_TRACE_SOURCES = {"音源", "官方网页", "Meting 镜像", "官方外链"} | {
+    name + suffix
+    for name in _SERVICE_NAMES
+    for suffix in ("", "/api", "/web", " / API 账号", " / 网页 Cookie")
+}
+_TRACE_REASONS = {
+    "仅试听",
+    "无可用音频",
+    "下载失败",
+    "下载或音频探测失败",
+    "没有可用音源",
+} | {f"{action}({code})" for action in ("请求失败", "获取失败") for code in ERROR_CODES}
+
+
 @dataclass
 class PlaybackTrace:
     """每次点歌独有；迭代器暂停下载时不会被其他点歌请求覆盖。"""
@@ -123,8 +145,17 @@ class PlaybackTrace:
     failures: list[str] = field(default_factory=list)
     trial: bool = False
     fee: int = 0
+    last_code: str = ""
+
+    def record_error(self, source: str, exc: BaseException):
+        self.last_code = error_code(exc)
+        self.record(source, f"请求失败({self.last_code})")
 
     def record(self, source: str, reason: str):
+        if source not in _TRACE_SOURCES:
+            source = "音源"
+        if reason not in _TRACE_REASONS:
+            reason = "请求失败(unknown)"
         message = f"{source}: {reason}"
         if message not in self.failures:
             self.failures.append(message)
@@ -139,14 +170,10 @@ class Comment:
     content: str
     nickname: str
     liked_count: int = 0
-    avatar_url: str = ""
+    avatar_url: str = field(default="", repr=False)
 
 
 _LRC_TAG = re.compile(r"\[[^\]]*\]")
-
-
-class SearchError(RuntimeError):
-    """搜索服务不可用或返回了不可用的业务响应。"""
 
 
 class NetEaseAPI:
@@ -169,20 +196,23 @@ class NetEaseAPI:
         proxy: str = "",
         ncm_api_base: str = "",
         meting_api: str = "",
-        cookie: str = "",
-        web_cookie: str = "",
+        cookie: str | Cookie = "",
+        web_cookie: str | Cookie = "",
         web_cookie_enabled: bool = False,
         web_enabled: bool = True,
         meting_enabled: bool = True,
         outer_enabled: bool = True,
+        image_max_mb: int = 4,
     ):
-        self.proxy = proxy or None
+        ncm_api_base = public_endpoint(ncm_api_base)
+        meting_api = public_endpoint(meting_api, query=True)
+        self.image_max_mb = image_max_mb
         self.api_sources = (
             [("外部 API", ncm_api_base.rstrip("/"))] if ncm_api_base else []
         )
         self.meting_api = meting_api or ""
-        self.cookie = normalize_cookie(cookie)
-        self.web_cookie = normalize_cookie(web_cookie) if web_cookie_enabled else ""
+        self.cookie = Cookie(cookie)
+        self.web_cookie = Cookie(web_cookie if web_cookie_enabled else "")
         self.web_cookie_enabled = web_cookie_enabled
         self.web_enabled = web_enabled
         self.meting_enabled = meting_enabled
@@ -191,17 +221,22 @@ class NetEaseAPI:
         self.web_account = AccountState()
         self._generation = 0
         self._probe_locks = {"api": asyncio.Lock(), "web": asyncio.Lock()}
-        # DummyCookieJar：禁用会话自动存/发 Cookie。
-        # 否则登录接口 Set-Cookie 会被 CookieJar 记住，与手动传入的 Cookie 头叠加，
-        # 可能出现重复/过期 MUSIC_U，导致会员鉴权时好时坏（VIP 歌偶尔变 30 秒试听）。
-        self.session = aiohttp.ClientSession(
-            headers=self.HEADERS,
-            cookie_jar=aiohttp.DummyCookieJar(),
-            timeout=aiohttp.ClientTimeout(total=15),
-        )
+        self.http = HttpClient(proxy=proxy, headers=self.HEADERS)
+
+    @property
+    def session(self):
+        return self.http.session
+
+    @property
+    def proxy(self):
+        return self.http.proxy
+
+    @proxy.setter
+    def proxy(self, value):
+        self.http.proxy = public_endpoint(value) or None
 
     async def close(self):
-        await self.session.close()
+        await self.http.close()
 
     @property
     def ncm_api_base(self) -> str:
@@ -210,14 +245,20 @@ class NetEaseAPI:
     def set_api_sources(self, sources: list[tuple[str, str]]):
         """服务切换使旧复核失效；各播放请求仍持有自己的服务/凭据快照。"""
         self.api_sources = list(
-            dict.fromkeys((name, url.rstrip("/")) for name, url in sources if url)
+            dict.fromkeys(
+                (name, public_endpoint(url).rstrip("/")) for name, url in sources if url
+            )
         )
         self._generation += 1
         self.account = AccountState()
         self.web_account = AccountState()
 
-    def set_cookie(self, cookie: str):
-        self.cookie = normalize_cookie(cookie)
+    def _embedded_revoked(self, service: str, base: str) -> bool:
+        # 子进程退出后同一端口可能被其他进程接管，旧快照不得继续发送凭据。
+        return service == "内置 API" and (service, base) not in self.api_sources
+
+    def set_cookie(self, cookie: str | Cookie):
+        self.cookie = Cookie(cookie)
         self._generation += 1
         self.account = AccountState()
 
@@ -227,17 +268,9 @@ class NetEaseAPI:
 
     def _proxy_for(self, url: str):
         """本机 API 不经过用户为公网网易云配置的 HTTP 代理。"""
-        host = urlsplit(url).hostname or ""
-        if host.lower() == "localhost":
-            return None
-        try:
-            if ipaddress.ip_address(host).is_loopback:
-                return None
-        except ValueError:
-            pass
-        return self.proxy
+        return self.http.proxy_for(url)
 
-    def _auth_headers(self, cookie: str | None = None) -> dict:
+    def _auth_headers(self, cookie: str | Cookie | None = None) -> dict:
         h = dict(self.HEADERS)
         value = self.cookie if cookie is None else cookie
         h["Cookie"] = normalize_cookie(value)
@@ -247,46 +280,61 @@ class NetEaseAPI:
         h["Pragma"] = "no-cache"
         return h
 
-    async def _api_request(
-        self, path: str, *, base: str = "", cookie: str | None = None, **params
-    ):
-        """凭据在 POST 对象中传递，绕过上游严格的 Cookie 字符串解析。
-
-        URL 只放随机缓存键；避免凭据出现在访问日志，同时隔离忽略请求体的缓存。
-        """
-        url = f"{base or self.ncm_api_base}{path}"
+    async def _api_response(
+        self, path: str, *, base: str = "", cookie: str | Cookie | None = None, **params
+    ) -> tuple[dict, list[str]]:
+        """凭据在 POST 对象中传递；URL 仅放随机缓存键，避免凭据进入访问日志。"""
         value = self.cookie if cookie is None else cookie
-        async with self.session.post(
-            url,
-            json={**params, "cookie": parse_cookie(value)},
+        async with self.http.request(
+            "POST",
+            f"{base or self.ncm_api_base}{path}",
+            json={
+                **{
+                    name: item.reveal() if isinstance(item, LoginValue) else item
+                    for name, item in params.items()
+                },
+                "cookie": parse_cookie(value),
+            },
             params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
             headers=self._auth_headers(value),
-            proxy=self._proxy_for(url),
             allow_redirects=False,
         ) as resp:
-            if 300 <= resp.status < 400:
-                raise RuntimeError("认证 API 拒绝重定向")
-            resp.raise_for_status()
-            result = await resp.json(content_type=None)
+            result = await self.http.read_json(resp)
             if not isinstance(result, dict):
-                raise ValueError("API 未返回 JSON 对象")
-            return result
+                raise ResponseError("API 未返回 JSON 对象")
+            return result, resp.headers.getall("Set-Cookie", [])
+
+    async def _api_request(
+        self, path: str, *, base: str = "", cookie: str | Cookie | None = None, **params
+    ):
+        result, _ = await self._api_response(path, base=base, cookie=cookie, **params)
+        return result
+
+    async def service_version(self, base: str) -> str:
+        """只展示经校验的服务版本；不发送当前账号或回显上游任意文本。"""
+        result = await self._api_request(
+            "/inner/version", base=base.rstrip("/"), cookie=""
+        )
+        data = result.get("data")
+        version = data.get("version") if isinstance(data, dict) else None
+        if (
+            result.get("code", 200) not in (200, "200")
+            or not isinstance(version, str)
+            or not re.fullmatch(r"v?[0-9]{1,5}(?:\.[0-9]{1,5}){2}", version)
+        ):
+            raise ResponseError("服务版本无效")
+        return version
 
     async def _get(
-        self, url: str, auth: bool = False, cookie: str | None = None, **kwargs
+        self, url: str, auth: bool = False, cookie: str | Cookie | None = None, **kwargs
     ):
-        headers = self._auth_headers(cookie) if auth else None
-        async with self.session.get(
+        return await self.http.json(
+            "GET",
             url,
-            proxy=self._proxy_for(url),
-            headers=headers,
+            headers=self._auth_headers(cookie) if auth else None,
             allow_redirects=not auth,
             **kwargs,
-        ) as resp:
-            if auth and 300 <= resp.status < 400:
-                raise RuntimeError("认证 API 拒绝重定向")
-            resp.raise_for_status()
-            return await resp.json(content_type=None)
+        )
 
     # ---------- 搜索 / 详情 ----------
 
@@ -297,20 +345,14 @@ class NetEaseAPI:
         ``SearchError``，避免调用层把上游故障误报成没有这首歌。
         """
         try:
-            async with self.session.post(
+            result = await self.http.json(
+                "POST",
                 self.SEARCH_URL,
                 data={"s": keyword, "type": 1, "limit": limit, "offset": 0},
-                proxy=self._proxy_for(self.SEARCH_URL),
                 allow_redirects=False,
-            ) as resp:
-                if 300 <= resp.status < 400:
-                    raise SearchError("搜索接口拒绝重定向")
-                resp.raise_for_status()
-                result = await resp.json(content_type=None)
-        except SearchError:
-            raise
-        except Exception:
-            raise SearchError("搜索请求失败") from None
+            )
+        except Exception as exc:
+            raise SearchError("搜索请求失败", code=error_code(exc)) from None
 
         if not isinstance(result, dict):
             raise SearchError("搜索响应格式错误")
@@ -318,8 +360,10 @@ class NetEaseAPI:
         if code is not None:
             try:
                 code_value = int(code)
-            except (TypeError, ValueError):
+            except (OverflowError, TypeError, ValueError):
                 raise SearchError("搜索响应业务码无效") from None
+            if not 100 <= code_value <= 999:
+                raise SearchError("搜索响应业务码无效")
             if code_value != 200:
                 raise SearchError(f"搜索接口返回业务错误(code={code_value})")
         result_data = result.get("result")
@@ -372,7 +416,9 @@ class NetEaseAPI:
             for s in songs:
                 s.pic_url = pic_map.get(s.id, "")
         except Exception as e:
-            logger.warning(f"[ncm_player] 获取封面失败，将使用无封面渲染: {e}")
+            logger.warning(
+                f"[ncm_player] 获取封面失败，将使用无封面渲染: {error_code(e)}"
+            )
         return songs
 
     # ---------- 播放地址 ----------
@@ -456,6 +502,8 @@ class NetEaseAPI:
             for service, base in sources:
                 label = f"{service}/{credential}"
                 for level in levels:
+                    if self._embedded_revoked(service, base):
+                        break
                     try:
                         result = await self._api_request(
                             "/song/url/v1",
@@ -475,7 +523,7 @@ class NetEaseAPI:
                             authenticated=account.login_valid is True,
                         )
                     except Exception as exc:
-                        trace.record(label, f"请求失败({type(exc).__name__})")
+                        trace.record_error(label, exc)
                         # 网络/服务错误不因换音质而恢复，直接切换服务。
                         break
                     if info and info.url not in seen:
@@ -509,7 +557,7 @@ class NetEaseAPI:
                         authenticated=account.login_valid is True,
                     )
                 except Exception as exc:
-                    trace.record("官方网页", f"请求失败({type(exc).__name__})")
+                    trace.record_error("官方网页", exc)
                     break
                 if info and info.url not in seen:
                     seen.add(info.url)
@@ -552,7 +600,7 @@ class NetEaseAPI:
                 avatar_url=user.get("avatarUrl", ""),
             )
         except Exception as e:
-            logger.warning(f"[ncm_player] 获取热评失败: {e}")
+            logger.warning(f"[ncm_player] 获取热评失败: {error_code(e)}")
             return None
 
     async def fetch_lyric(self, song_id: int) -> list[str] | None:
@@ -572,7 +620,7 @@ class NetEaseAPI:
                     lines.append(text)
             return lines or None
         except Exception as e:
-            logger.warning(f"[ncm_player] 获取歌词失败: {e}")
+            logger.warning(f"[ncm_player] 获取歌词失败: {error_code(e)}")
             return None
 
     # ---------- 二维码登录（依赖 NeteaseCloudMusicApi 服务） ----------
@@ -583,105 +631,96 @@ class NetEaseAPI:
         旧版固定 timestamp=0 会导致扫码状态被缓存，迟迟查不到登录成功"""
         return int(time.time() * 1000)
 
-    async def qr_key(self, base: str = "") -> str:
+    async def qr_key(self, base: str = "") -> LoginValue:
         result = await self._api_request("/login/qr/key", base=base, cookie="")
-        return (result.get("data") or {})["unikey"]
+        return LoginValue((result.get("data") or {})["unikey"])
 
-    async def qr_create(self, key: str, base: str = "") -> str:
-        """返回二维码图片的 base64 data-uri"""
+    async def qr_create(self, key: LoginValue | str, base: str = "") -> LoginValue:
+        """返回仅供向管理员发送的二维码。"""
         result = await self._api_request(
-            "/login/qr/create", base=base, cookie="", key=key, qrimg="true"
+            "/login/qr/create", base=base, cookie="", key=LoginValue(key), qrimg="true"
         )
-        return (result.get("data") or {})["qrimg"]
+        return LoginValue((result.get("data") or {})["qrimg"])
 
-    async def qr_check(self, key: str, base: str = "") -> tuple[int, str]:
+    async def qr_check(
+        self, key: LoginValue | str, base: str = ""
+    ) -> tuple[int, Cookie]:
         """轮询扫码状态。返回 (code, cookie)。800 过期 801 等待 802 待确认 803 成功。
 
         只在 803 时提取新 Cookie；响应体优先，补充 Set-Cookie 中缺少的字段，
         避免登录成功却拿到空 cookie（表现为重启/刷新后"掉登录"）。
         """
-        url = f"{base or self.ncm_api_base}/login/qr/check"
-        async with self.session.post(
-            url,
-            proxy=self._proxy_for(url),
-            headers=self._auth_headers(""),
-            json={"key": key, "cookie": {}},
-            params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
-            allow_redirects=False,
-        ) as resp:
-            if 300 <= resp.status < 400:
-                raise RuntimeError("扫码接口拒绝重定向")
-            resp.raise_for_status()
-            result = await resp.json(content_type=None)
+        result, cookies = await self._api_response(
+            "/login/qr/check", base=base, cookie="", key=LoginValue(key)
+        )
+        try:
             code = int(result.get("code", 0))
-            if code != 803:
-                return code, ""
-            return code, response_cookie(
-                result.get("cookie", ""), resp.headers.getall("Set-Cookie", [])
-            )
+        except (ValueError, TypeError, OverflowError):
+            raise ResponseError("扫码状态无效") from None
+        if code != 803:
+            return code, Cookie()
+        return code, response_cookie(result.get("cookie", ""), cookies)
 
     async def send_captcha(
-        self, phone: str, countrycode: str = "86", base: str = ""
+        self, phone: LoginValue | str, countrycode: str = "86", base: str = ""
     ) -> None:
         """发送短信；请求和异常中的敏感参数不得进入日志或聊天。"""
         try:
             result = await self._api_request(
-                "/captcha/sent", base=base, cookie="", phone=phone, ctcode=countrycode
+                "/captcha/sent",
+                base=base,
+                cookie="",
+                phone=LoginValue(phone),
+                ctcode=countrycode,
             )
             if result.get("code") != 200:
                 raise ValueError(
                     "验证码发送未成功；可能受到风控，请稍后在官方客户端确认"
                 )
-        except Exception:
-            raise ValueError(
-                "验证码发送失败或受到风控；请检查服务或稍后在官方客户端确认"
+        except Exception as exc:
+            raise ResponseError(
+                "验证码发送失败或受到风控；请检查服务或稍后在官方客户端确认",
+                code=error_code(exc),
             ) from None
 
     async def login_cellphone(
-        self, phone: str, captcha: str, countrycode: str = "86", base: str = ""
-    ) -> str:
+        self,
+        phone: LoginValue | str,
+        captcha: LoginValue | str,
+        countrycode: str = "86",
+        base: str = "",
+    ) -> Cookie:
         """返回新的认证 Cookie；仅采用本次响应，不使用已有会话 Cookie。"""
         try:
-            url = f"{base or self.ncm_api_base}/login/cellphone"
-            async with self.session.post(
-                url,
-                proxy=self._proxy_for(url),
-                headers=self._auth_headers(""),
-                json={
-                    "phone": phone,
-                    "countrycode": countrycode,
-                    "captcha": captcha,
-                    "cookie": {},
-                },
-                params={"timestamp": self._ts(), "_ncm_nonce": uuid.uuid4().hex},
-                allow_redirects=False,
-            ) as resp:
-                if 300 <= resp.status < 400:
-                    raise ValueError("验证码接口拒绝重定向")
-                resp.raise_for_status()
-                result = await resp.json(content_type=None)
-                if result.get("code") != 200:
-                    raise ValueError(
-                        "验证码登录未成功；请核对验证码，若受风控请停止重试"
-                    )
-                cookie = response_cookie(
-                    result.get("cookie", ""), resp.headers.getall("Set-Cookie", [])
-                )
-                if not has_music_u(cookie):
-                    raise ValueError("服务未返回可用的新认证 Cookie；原登录态未更改")
-                return cookie
-        except Exception:
-            raise ValueError(
-                "验证码登录请求失败或受到风控；请检查服务或稍后重试"
+            result, cookies = await self._api_response(
+                "/login/cellphone",
+                base=base,
+                cookie="",
+                phone=LoginValue(phone),
+                countrycode=countrycode,
+                captcha=LoginValue(captcha),
+            )
+            if result.get("code") != 200:
+                raise ValueError("验证码登录未成功")
+            cookie = response_cookie(result.get("cookie", ""), cookies)
+            if not has_music_u(cookie):
+                raise ValueError("服务未返回可用的新认证 Cookie")
+            return cookie
+        except Exception as exc:
+            raise ResponseError(
+                "验证码登录请求失败或受到风控；请检查服务或稍后重试",
+                code=error_code(exc),
             ) from None
 
     # 登录态复核防抖间隔（秒）：避免每首 VIP 歌都重复打 /login/status
     LOGIN_CHECK_INTERVAL = 60
 
     async def _probe_account(
-        self, cookie: str, service: str, base: str
+        self, cookie: str | Cookie, service: str, base: str
     ) -> AccountState:
         async def request(path: str, direct: str, **params):
+            if self._embedded_revoked(service, base):
+                raise RequestError("内置服务已撤销")
             if base:
                 return await self._api_request(path, base=base, cookie=cookie, **params)
             return await self._get(
@@ -701,7 +740,7 @@ class NetEaseAPI:
         if int(code) != 200:
             # 风控/服务错误不是 cookie 已过期的直接证据。
             if int(code) not in (301, 401):
-                raise ValueError(f"账号接口 code={code}")
+                raise ResponseError("账号接口未返回成功状态")
             reason = "bad_code"
         elif account.get("anonimous") or account.get("anonymous"):
             reason = "guest"
@@ -737,7 +776,7 @@ class NetEaseAPI:
                 error = "会员接口 UID 不一致"
         except Exception as exc:
             membership = {}
-            error = f"会员查询失败({type(exc).__name__})"
+            error = f"会员查询失败({error_code(exc)})"
         vip, label = membership_status(membership, profiles)
         if vip is None and base:
             try:
@@ -786,6 +825,7 @@ class NetEaseAPI:
             sources = tuple(self.api_sources) or (("官方网页", ""),)
             checked, errors, rejected = [], [], []
             for service, base in sources:
+                service = _service_label(service)
                 try:
                     state = await self._probe_account(cookie, service, base)
                     checked.append(state)
@@ -794,7 +834,11 @@ class NetEaseAPI:
                     if state.login_valid is False:
                         rejected.append(state)
                 except Exception as exc:
-                    errors.append(f"{service}: {type(exc).__name__}")
+                    category = error_code(exc)
+                    # 保留旧版状态文本中的固定 HTTP 错误标记，不输出动态类名。
+                    if category == "http":
+                        category = "http (ClientResponseError)"
+                    errors.append(f"{service}: {category}")
             if generation != self._generation:
                 return False
             valid = next((state for state in checked if state.login_valid), None)
@@ -832,15 +876,11 @@ class NetEaseAPI:
     async def check_audio_url(self, url: str) -> bool:
         """URL 发送模式只读少量响应，不在本机下载整首音频。"""
         try:
-            async with self.session.get(
-                url,
-                proxy=self._proxy_for(url),
-                headers={"Range": "bytes=0-1023"},
-                timeout=aiohttp.ClientTimeout(total=15),
+            async with self.http.request(
+                "GET", url, headers={"Range": "bytes=0-1023"}, timeout=15
             ) as resp:
-                resp.raise_for_status()
                 self._check_audio_type(resp)
-                sample = await resp.content.read(1024)
+                sample = await self.http.read_sample(resp, 1024)
                 if self._looks_like_error_body(sample):
                     raise ValueError("音频响应正文是错误页")
                 return bool(sample)
@@ -880,87 +920,59 @@ class NetEaseAPI:
     def _check_audio_type(resp):
         ctype = (resp.content_type or "").lower()
         if not (ctype.startswith("audio/") or ctype == "application/octet-stream"):
-            raise ValueError(f"返回的不是音频(content-type={ctype})")
+            raise ResponseError("返回的不是音频", code="mime")
 
     async def fetch_bytes(self, url: str, timeout: int = 10) -> bytes | None:
-        """下载小文件（封面图、头像等）"""
+        """按解压后实收字节限制封面和头像；缺图或请求失败交给渲染层降级。"""
+        if not isinstance(url, str) or not url.strip():
+            return None
         try:
-            async with self.session.get(
-                url, proxy=self.proxy, timeout=aiohttp.ClientTimeout(total=timeout)
-            ) as resp:
-                resp.raise_for_status()
-                return await resp.read()
-        except Exception as e:
-            logger.warning(f"[ncm_player] 下载资源失败 {url}: {e}")
+            async with self.http.request("GET", url, timeout=timeout) as resp:
+                if not resp.content_type.lower().startswith("image/"):
+                    raise ResponseError("返回的不是图片", code="mime")
+                image = await self.http.read_bytes(
+                    resp, limit=self.image_max_mb * 1024 * 1024
+                )
+                if not image:
+                    raise ResponseError("图片响应为空", code="incomplete")
+                return image
+        except Exception as exc:
+            logger.warning(f"[ncm_player] 下载图片失败: {error_code(exc)}")
             return None
 
-    async def download(self, url: str, dest: str, max_mb: int, timeout: int) -> int:
+    async def download(self, url: str, dest: str, max_mb: float, timeout: int) -> int:
         """流式下载音频到本地，超限即中止，失败自动重试一次。返回实际字节数。
 
         timeout 语义为「停滞超时」（sock_read）：只要数据持续到达就不判超时，
         避免旧版 total 总超时把网速慢但正常下载的大文件（无损/母带）掐死。
         """
-        limit = max_mb * 1024 * 1024
+        limit = int(max_mb * 1024 * 1024)
         last_err: Exception | None = None
         for attempt in range(2):
             written = 0
             try:
-                async with self.session.get(
-                    url,
-                    proxy=self._proxy_for(url),
-                    timeout=aiohttp.ClientTimeout(
-                        total=None, connect=10, sock_connect=10, sock_read=timeout
-                    ),
+                async with self.http.request(
+                    "GET", url, timeout=download_timeout(timeout)
                 ) as resp:
-                    resp.raise_for_status()
                     self._check_audio_type(resp)
-                    expected_length = None
-                    if resp.status == 206:
-                        match = re.fullmatch(
-                            r"bytes (\d+)-(\d+)/(\d+)",
-                            resp.headers.get("Content-Range", ""),
-                            flags=re.IGNORECASE,
-                        )
-                        if (
-                            not match
-                            or int(match[1]) != 0
-                            or int(match[2]) + 1 != int(match[3])
-                        ):
-                            raise ValueError("音频响应仅包含部分内容")
-                        expected_length = int(match[3])
-                    length = resp.content_length or 0
-                    encoded = bool(resp.headers.get("Content-Encoding"))
-                    if expected_length and not encoded and expected_length > limit:
-                        raise ValueError(
-                            f"文件 {expected_length / 1024 / 1024:.1f}MB 超过上限 {max_mb}MB"
-                        )
-                    if length and not encoded and length > limit:
-                        raise ValueError(
-                            f"文件 {length / 1024 / 1024:.1f}MB 超过上限 {max_mb}MB"
-                        )
-                    first = await resp.content.read(4096)
-                    if self._looks_like_error_body(first):
-                        raise ValueError("音频响应正文是错误页")
-                    if len(first) > limit:
-                        raise ValueError(f"文件超过下载上限 {max_mb}MB")
+                    chunks = self.http.iter_bytes(resp, limit=limit, require_full=True)
+                    first = await anext(chunks, b"")
+                    if not first:
+                        raise ResponseError("音频响应为空", code="incomplete")
+                    if self._looks_like_error_body(first[:4096]):
+                        raise ResponseError("音频响应正文是错误页", code="mime")
                     with open(dest, "wb") as f:
                         written = len(first)
                         f.write(first)
-                        async for chunk in resp.content.iter_chunked(65536):
+                        async for chunk in chunks:
                             written += len(chunk)
-                            if written > limit:
-                                raise ValueError(f"文件超过下载上限 {max_mb}MB")
                             f.write(chunk)
-                    if expected_length and not encoded and written != expected_length:
-                        raise ValueError("音频响应长度与 Content-Range 不一致")
-                    if length and not encoded and written != length:
-                        raise ValueError("音频响应长度与 Content-Length 不一致")
-                if not written:
-                    raise ValueError("音频响应为空")
                 return written
             except Exception as e:
                 last_err = e
                 if attempt == 0:
-                    logger.warning(f"[ncm_player] 下载失败，3 秒后重试: {e}")
+                    logger.warning(
+                        f"[ncm_player] 下载失败，3 秒后重试: {error_code(e)}"
+                    )
                     await asyncio.sleep(3)
         raise last_err

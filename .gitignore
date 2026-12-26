@@ -6,3 +6,23 @@ __pycache__/
 bin/
 *.part
 .slim/
+
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.log
+ncm_cookie.txt
+ncm_cookie_*.tmp
+ncm_api_server/
+secrets/
+
+# Retired login artifacts and local credential backups
+login_qr_*.png
+ncm_cookie_*
+ncm_cookie.*
+*.fernet
+*.key.bak

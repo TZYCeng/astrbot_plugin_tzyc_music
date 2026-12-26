@@ -20,8 +20,55 @@ _ATTRIBUTES = {
 _COOKIE_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$")
 
 
-def parse_cookie(cookie: str) -> dict[str, str]:
+class LoginValue:
+    """只在请求或消息组件边界解包；调试打印和容器 repr 不包含原文。"""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: "str | LoginValue" = ""):
+        if isinstance(value, LoginValue):
+            value = value._value
+        if not isinstance(value, str):
+            raise ValueError("登录参数格式错误")
+        self._value = value
+
+    def __repr__(self) -> str:
+        return "<LoginValue: hidden>"
+
+    def __bool__(self) -> bool:
+        return bool(self._value)
+
+    def reveal(self) -> str:
+        return self._value
+
+
+class Cookie:
+    """默认不可打印；仅在构造请求或加密存储时显式取值。"""
+
+    __slots__ = ("_value",)
+
+    def __init__(self, value: "str | Cookie" = ""):
+        self._value = normalize_cookie(value)
+
+    def __repr__(self) -> str:
+        return "<Cookie: hidden>"
+
+    def __bool__(self) -> bool:
+        return bool(self._value)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Cookie):
+            return NotImplemented
+        return self._value == other._value
+
+    def as_header(self) -> str:
+        return self._value
+
+
+def parse_cookie(cookie: str | Cookie) -> dict[str, str]:
     """兼容浏览器 Cookie 和上游拼接的 Set-Cookie；同名字段取最后一个。"""
+    if isinstance(cookie, Cookie):
+        cookie = cookie.as_header()
     if not isinstance(cookie, str):
         return {}
     value = cookie.strip()
@@ -45,29 +92,29 @@ def parse_cookie(cookie: str) -> dict[str, str]:
     return pairs
 
 
-def normalize_cookie(cookie: str) -> str:
+def normalize_cookie(cookie: str | Cookie) -> str:
     return "; ".join(f"{key}={value}" for key, value in parse_cookie(cookie).items())
 
 
-def response_cookie(body_cookie: str, set_cookies: list[str]) -> str:
+def response_cookie(body_cookie: str, set_cookies: list[str]) -> Cookie:
     """响应体优先；仅用本次响应头补充缺失字段，不使用会话 CookieJar。"""
     pairs = parse_cookie(body_cookie)
     for raw in set_cookies:
         for key, value in parse_cookie(raw.split(";", 1)[0]).items():
             if not pairs.get(key):
                 pairs[key] = value
-    return normalize_cookie("; ".join(f"{k}={v}" for k, v in pairs.items()))
+    return Cookie("; ".join(f"{k}={v}" for k, v in pairs.items()))
 
 
-def has_music_u(cookie: str) -> bool:
+def has_music_u(cookie: str | Cookie) -> bool:
     return bool(parse_cookie(cookie).get("MUSIC_U", "").strip('"'))
 
 
-def cookie_keys(cookie: str) -> list[str]:
+def cookie_keys(cookie: str | Cookie) -> list[str]:
     return list(parse_cookie(cookie))
 
 
-@dataclass(frozen=True)
+@dataclass(repr=False, frozen=True)
 class AccountState:
     """一次完整复核的不可变快照；网络错误与非会员是不同状态。"""
 

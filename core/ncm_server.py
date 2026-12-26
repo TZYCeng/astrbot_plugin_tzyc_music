@@ -12,11 +12,17 @@ import re
 import shutil
 import socket
 from collections import deque
+from collections.abc import Callable, Coroutine
+from contextlib import suppress
 from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import urlsplit
 
 import aiohttp
 from astrbot.api import logger
+
+from .errors import RequestError, error_code
+from .http import HttpClient, public_endpoint
 
 RELEASE_TAG = "v4.40.1"
 RELEASE_BASE = (
@@ -48,19 +54,40 @@ _ASSETS = {
 }
 DEFAULT_ACCELERATORS = ["https://ghfast.top/", "https://gh-proxy.com/"]
 _DOWNLOAD_TIMEOUT = aiohttp.ClientTimeout(total=3600, connect=15, sock_read=60)
-_SENSITIVE_LOG = re.compile(
-    r"cookie|authorization|MUSIC_[UA]|csrf|token|password|captcha|phone|二维码|验证码",
-    re.I,
-)
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_STOP_TIMEOUT = 5
+_MAX_LOG_LINE = 1024
+_LOG_OMITTED = "[未识别 API 日志已省略]"
+_LOG_EVENTS = {
+    "service started": "[API 启动]",
+    "EADDRINUSE": "[API 端口占用]",
+    "EACCES": "[API 权限不足]",
+    "ENOENT": "[API 文件不存在]",
+    "ETIMEDOUT": "[API 请求超时]",
+    "ECONNREFUSED": "[API 连接被拒绝]",
+    "ECONNRESET": "[API 连接重置]",
+}
+_T = TypeVar("_T")
 
 
 def sanitize_api_log(text: str) -> str:
-    """API 可能打印请求体，敏感行整体省略，不把凭据带进诊断和 AstrBot 日志。"""
-    text = _ANSI.sub("", text).strip()
-    if _SENSITIVE_LOG.search(text):
-        return "[敏感 API 日志已省略]"
-    return re.sub(r"(?<!\d)1[3-9]\d{9}(?!\d)", "[手机号已省略]", text)[:1000]
+    """只输出固定事件，不转发原文：凭据、请求体及其任意片段均不可信。"""
+    return _LOG_EVENTS.get(text.removesuffix("\r"), _LOG_OMITTED) if text else ""
+
+
+async def _finish(coro: Coroutine[Any, Any, _T]) -> _T:
+    """持锁等不可中断的资源操作结束；即使反复取消，也不遗留后台写入或进程。"""
+    task = asyncio.create_task(coro)
+    cancelled = False
+    try:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result()
+    finally:
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 class EmbeddedNcmServer:
@@ -73,18 +100,24 @@ class EmbeddedNcmServer:
         acceleration_enabled: bool = True,
         accelerators: list[str] | None = None,
         log_output: bool = False,
+        on_exit: Callable[[int], None] | None = None,
     ):
         self.dir = Path(data_dir).resolve() / "ncm_api_server"
         self.runtime_dir = self.dir / "runtime"
         self.port = int(port)
-        self.proxy = proxy or None
+        self.proxy = public_endpoint(proxy) or None
         self.acceleration_enabled = acceleration_enabled
         configured = DEFAULT_ACCELERATORS if accelerators is None else accelerators
         if not isinstance(configured, list):
             raise ValueError("GitHub 加速地址必须是列表")
-        self.accelerators = ([mirror] if mirror else []) + configured
+        self.accelerators = [
+            public_endpoint(item) for item in ([mirror] if mirror else []) + configured
+        ]
         self.log_output = log_output
+        self._on_exit = on_exit
         self.process: asyncio.subprocess.Process | None = None
+        self.last_exit_code: int | None = None
+        self._watch_task: asyncio.Task | None = None
         self._log_tasks: list[asyncio.Task] = []
         self._lock = asyncio.Lock()
         self.recent_logs: deque[str] = deque(maxlen=20)
@@ -135,39 +168,43 @@ class EmbeddedNcmServer:
     async def ensure_binary(self):
         self._check_owned_dir()
         path = self.bin_path
-        if await asyncio.to_thread(self._verify_binary, path):
+        if await _finish(asyncio.to_thread(self._verify_binary, path)):
             path.chmod(0o755)
             return
         self.state = "下载中"
         self.dir.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".part")
         size, _ = ASSET_DIGESTS[self._asset_name()]
-        for url in self.download_urls():
-            # 只在同一次、同一个源的重试中续传，不能拼接不同镜像的响应。
+        try:
+            for index, url in enumerate(self.download_urls(), 1):
+                # 只在同一次、同一个源的重试中续传，不能拼接不同镜像的响应。
+                tmp.unlink(missing_ok=True)
+                for attempt in range(2):
+                    try:
+                        await self._download(url, tmp, size)
+                        if not await _finish(
+                            asyncio.to_thread(self._verify_binary, tmp)
+                        ):
+                            raise ValueError("Release 文件大小或 SHA-256 不匹配")
+                        os.replace(tmp, path)
+                        path.chmod(0o755)
+                        logger.info(f"[ncm_player] API {RELEASE_TAG} 下载校验完成")
+                        return
+                    except (
+                        ValueError,
+                        RequestError,
+                        asyncio.TimeoutError,
+                        OSError,
+                    ) as exc:
+                        logger.warning(
+                            f"[ncm_player] API 下载源 #{index} "
+                            f"第 {attempt + 1} 次失败: {error_code(exc)}"
+                        )
+                        if isinstance(exc, ValueError):
+                            tmp.unlink(missing_ok=True)
+            raise RuntimeError("API 所有下载源失败，请检查 GitHub 加速地址、网络或代理")
+        finally:
             tmp.unlink(missing_ok=True)
-            for attempt in range(2):
-                try:
-                    await self._download(url, tmp, size)
-                    if not await asyncio.to_thread(self._verify_binary, tmp):
-                        tmp.unlink(missing_ok=True)
-                        raise ValueError("Release 文件大小或 SHA-256 不匹配")
-                    os.replace(tmp, path)
-                    path.chmod(0o755)
-                    logger.info(f"[ncm_player] API {RELEASE_TAG} 下载校验完成")
-                    return
-                except (
-                    ValueError,
-                    aiohttp.ClientError,
-                    asyncio.TimeoutError,
-                    OSError,
-                ) as exc:
-                    logger.warning(
-                        f"[ncm_player] API 下载源 {urlsplit(url).hostname} "
-                        f"第 {attempt + 1} 次失败: {type(exc).__name__}"
-                    )
-                    if isinstance(exc, ValueError):
-                        tmp.unlink(missing_ok=True)
-        raise RuntimeError("API 所有下载源失败，请检查 GitHub 加速地址、网络或代理")
 
     async def _download(self, url: str, tmp: Path, expected_size: int):
         offset = tmp.stat().st_size if tmp.exists() else 0
@@ -175,9 +212,10 @@ class EmbeddedNcmServer:
             tmp.unlink()
             offset = 0
         headers = {"Range": f"bytes={offset}-"} if offset else {}
-        async with aiohttp.ClientSession(timeout=_DOWNLOAD_TIMEOUT) as session:
-            async with session.get(url, proxy=self.proxy, headers=headers) as resp:
-                resp.raise_for_status()
+        async with HttpClient(proxy=self.proxy) as client:
+            async with client.request(
+                "GET", url, headers=headers, timeout=_DOWNLOAD_TIMEOUT
+            ) as resp:
                 if resp.status == 206:
                     match = re.fullmatch(
                         r"bytes (\d+)-(\d+)/(\d+)",
@@ -194,13 +232,13 @@ class EmbeddedNcmServer:
                 append = offset > 0 and resp.status == 206
                 written = offset if append else 0
                 with tmp.open("ab" if append else "wb") as file:
-                    async for chunk in resp.content.iter_chunked(1 << 20):
+                    async for chunk in client.iter_bytes(
+                        resp, limit=expected_size - written, chunk_size=1 << 20
+                    ):
                         written += len(chunk)
-                        if written > expected_size:
-                            raise ValueError("下载超过已发布资产大小")
                         file.write(chunk)
                 if written != expected_size:
-                    raise aiohttp.ClientPayloadError("Release 下载不完整")
+                    raise RequestError("Release 下载不完整", code="incomplete")
 
     def _check_owned_dir(self):
         if self.dir.is_symlink() or self.dir.resolve() != self.dir:
@@ -218,17 +256,22 @@ class EmbeddedNcmServer:
                 ) from exc
 
     async def _read_logs(self, stream: asyncio.StreamReader):
-        # 使用分块读取，防止上游单行过长导致 readline 抛错后管道堵塞。
+        # 持续排空管道。超长记录丢弃至换行，不能把尾部当作另一条记录。
         pending = b""
+        discard = False
         while chunk := await stream.read(4096):
-            pending += chunk
-            while b"\n" in pending:
-                line, pending = pending.split(b"\n", 1)
-                self._log_line(line)
-            if len(pending) > 8192:
-                self._log_line(pending)
-                pending = b""
-        if pending:
+            while chunk:
+                part, sep, chunk = chunk.partition(b"\n")
+                if len(pending) + len(part) > _MAX_LOG_LINE:
+                    discard = True
+                if not discard:
+                    pending += part
+                    if sep:
+                        self._log_line(pending)
+                if sep:
+                    pending = b""
+                    discard = False
+        if pending and not discard:
             self._log_line(pending)
 
     def _log_line(self, raw: bytes):
@@ -238,22 +281,52 @@ class EmbeddedNcmServer:
             if self.log_output:
                 logger.info(f"[ncm_api] {line}")
 
+    async def _spawn(self, env: dict[str, str]):
+        # 即使调用方在创建进程时取消，也要先接管句柄，交给 _stop 回收。
+        self.process = await asyncio.create_subprocess_exec(
+            str(self.bin_path),
+            cwd=str(self.dir),
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        self._log_tasks = [
+            asyncio.create_task(self._read_logs(stream))
+            for stream in (self.process.stdout, self.process.stderr)
+            if stream is not None
+        ]
+
     async def _start(self) -> str:
-        if self.process and self.process.returncode is None and self.state == "运行中":
-            return self.base_url
+        if self.process:
+            if self.process.returncode is None and self.state == "运行中":
+                return self.base_url
+            # 退出信号可能已到达，但监控任务尚未拿到锁；重启前先结算上一代。
+            if self._watch_task and self.process.returncode is not None:
+                self._record_exit(self.process.returncode)
+            await self._stop()
         self.last_error = ""
+        self.last_exit_code = None
         self.recent_logs.clear()
+        stage = "端口检查"
         try:
             self._check_port()
+            stage = "程序下载或校验"
             await self.ensure_binary()
+            stage = "运行目录检查"
             if (
                 self.runtime_dir.is_symlink()
                 or self.runtime_dir.resolve() != self.runtime_dir
             ):
                 raise RuntimeError("API 临时目录必须位于插件托管目录内")
-            self.runtime_dir.mkdir(parents=True, exist_ok=True)
-            env = dict(os.environ)
-            # 上游 os.tmpdir() 中的 anonymous_token / xeapi_public_key 必须隔离。
+            self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            # 独立可执行文件无需继承宿主的令牌、代理、调试开关或运行时注入项。
+            env = {
+                name: os.environ[name]
+                for name in ("SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "TZ")
+                if name in os.environ
+            }
+            # 上游临时文件与宿主隔离。
             env.update(
                 {
                     "PORT": str(self.port),
@@ -264,82 +337,125 @@ class EmbeddedNcmServer:
                 }
             )
             self.state = "启动中"
-            self.process = await asyncio.create_subprocess_exec(
-                str(self.bin_path),
-                cwd=str(self.dir),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            self._log_tasks = [
-                asyncio.create_task(self._read_logs(stream))
-                for stream in (self.process.stdout, self.process.stderr)
-            ]
+            stage = "进程创建"
+            await _finish(self._spawn(env))
+            stage = "版本健康检查"
             await self._wait_ready()
+            if self.process.returncode is not None:
+                raise RuntimeError("API 子进程在启动期间退出")
             self.state = "运行中"
-            logger.info(
-                f"[ncm_player] 内置 API {self.version} 已就绪 ({self.base_url})"
-            )
+            self._watch_task = asyncio.create_task(self._watch_exit(self.process))
+            logger.info(f"[ncm_player] 内置 API {RELEASE_TAG} 已就绪")
             return self.base_url
         except asyncio.CancelledError:
             await self._stop()
             raise
         except Exception as exc:
+            if self.process is not None:
+                self.last_exit_code = self.process.returncode
             await self._stop()
-            self.last_error = sanitize_api_log(str(exc))
+            self.last_error = f"API {stage}失败（{error_code(exc)}）"
             self.state = "启动失败"
-            raise
+            raise RuntimeError(self.last_error) from None
 
     async def _wait_ready(self, timeout: float = 60):
         deadline = asyncio.get_running_loop().time() + timeout
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=2)
-        ) as session:
+        async with HttpClient() as client:
             while asyncio.get_running_loop().time() < deadline:
                 if not self.process or self.process.returncode is not None:
                     code = self.process.returncode if self.process else "无进程"
                     raise RuntimeError(f"API 子进程退出(code={code})")
                 try:
-                    async with session.get(f"{self.base_url}/inner/version") as resp:
-                        data = await resp.json(content_type=None)
-                        version = str((data.get("data") or {}).get("version") or "")
+                    async with client.request(
+                        "GET",
+                        f"{self.base_url}/inner/version",
+                        timeout=2,
+                        allow_redirects=False,
+                    ) as resp:
+                        data = await client.read_json(resp)
+                        version = (data.get("data") or {}).get("version")
                         if (
                             resp.status == 200
                             and data.get("code") == 200
-                            and version.lstrip("v") == RELEASE_TAG.lstrip("v")
+                            and version in (RELEASE_TAG, RELEASE_TAG[1:])
                         ):
                             self.version = version
                             return
-                except (
-                    aiohttp.ClientError,
-                    ValueError,
-                    asyncio.TimeoutError,
-                    AttributeError,
-                ):
+                except (RequestError, AttributeError):
                     pass
                 await asyncio.sleep(0.25)
         raise RuntimeError("API 启动超时或版本健康检查失败")
 
-    async def _stop(self):
-        proc = self.process
-        if proc and proc.returncode is None:
-            try:
-                proc.terminate()
-                await asyncio.wait_for(proc.wait(), timeout=5)
-            except (ProcessLookupError, asyncio.TimeoutError):
-                if proc.returncode is None:
-                    try:
-                        proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    await proc.wait()  # 回收后才能删除 Windows 下的可执行文件。
+    def _record_exit(self, code: int):
+        # 就绪后任何非主动退出（含 0）都意味着本地地址失效。先撤销再让出事件循环。
         self.process = None
-        for task in self._log_tasks:
-            task.cancel()
-        await asyncio.gather(*self._log_tasks, return_exceptions=True)
-        self._log_tasks.clear()
-        self.state = "已停止"
         self.version = ""
+        self.state = "异常退出"
+        self.last_exit_code = code
+        self.last_error = f"内置 API 异常退出（退出码 {code}）"
+        logger.warning(f"[ncm_player] {self.last_error}")
+        if self._on_exit is not None:
+            try:
+                self._on_exit(code)
+            except Exception as exc:
+                logger.warning(f"[ncm_player] API 退出回调失败: {error_code(exc)}")
+
+    async def _watch_exit(self, proc: asyncio.subprocess.Process):
+        try:
+            code = await proc.wait()
+        except Exception as exc:
+            logger.warning(f"[ncm_player] API 退出监控改用轮询: {error_code(exc)}")
+            while proc.returncode is None:
+                await asyncio.sleep(0.25)
+            code = proc.returncode
+        async with self._lock:
+            if (
+                self.process is not proc
+                or self._watch_task is not asyncio.current_task()
+            ):
+                return
+            self._watch_task = None
+            self._record_exit(code)
+            await self._close_logs()
+
+    async def _close_logs(self):
+        tasks, self._log_tasks = self._log_tasks, []
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _stop(self):
+        # 调用方持有 _lock。即使维护超时或卸载重复取消，仍等回收完毕再释放锁。
+        await _finish(self._shutdown())
+
+    async def _shutdown(self):
+        watcher, self._watch_task = self._watch_task, None
+        if watcher is not None:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+        proc = self.process
+        self.version = ""
+        self.state = "停止中"
+        try:
+            if proc is not None and proc.returncode is None:
+                with suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=_STOP_TIMEOUT)
+                except asyncio.TimeoutError:
+                    if proc.returncode is None:
+                        with suppress(ProcessLookupError):
+                            proc.kill()
+                        await asyncio.wait_for(proc.wait(), timeout=_STOP_TIMEOUT)
+        except Exception as exc:
+            # 不能确认退出时保留句柄，后续可重试停止，禁止继续删除或启动第二个实例。
+            self.state = "停止失败"
+            self.last_error = f"API 停止失败（{error_code(exc)}）"
+            raise RuntimeError(self.last_error) from None
+        finally:
+            await self._close_logs()
+        self.process = None
+        self.state = "已停止"
 
     async def start(self) -> str:
         async with self._lock:
@@ -352,7 +468,7 @@ class EmbeddedNcmServer:
     async def _remove_files(self):
         self._check_owned_dir()
         if self.dir.exists():
-            await asyncio.to_thread(shutil.rmtree, self.dir)
+            await _finish(asyncio.to_thread(shutil.rmtree, self.dir))
 
     async def remove(self):
         async with self._lock:

@@ -5,7 +5,7 @@ import unittest
 
 from aiohttp import web
 
-from .support import account_payload, api_module, auth, serve
+from .support import account_payload, api_module, auth, fake_cookie, serve
 
 NetEaseAPI = api_module.NetEaseAPI
 
@@ -13,7 +13,13 @@ NetEaseAPI = api_module.NetEaseAPI
 class LoginTests(unittest.IsolatedAsyncioTestCase):
     async def test_qr_and_sms_cookie_survive_real_http_boundary(self):
         """回归：扫码 body 原样拼接会让严格上游解析丢失 MUSIC_U。"""
-        raw = "__csrf=csrf; Max-Age=10; Path=/;MUSIC_U=token==; Path=/;MUSIC_A=guest"
+        raw = (
+            fake_cookie("csrf", "__csrf")
+            + "; Max-Age=10; Path=/;"
+            + fake_cookie("token==")
+            + "; Path=/;"
+            + fake_cookie("guest", "MUSIC_A")
+        )
         calls = []
 
         async def handler(request):
@@ -84,7 +90,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response(result)
 
         async with serve(handler) as base:
-            api = NetEaseAPI(ncm_api_base=base, cookie="MUSIC_U=valid")
+            api = NetEaseAPI(ncm_api_base=base, cookie=fake_cookie("valid"))
             self.addAsyncCleanup(api.close)
             self.assertTrue(await api.probe_login(force=True))
             self.assertIsNone(api.account.vip)
@@ -109,11 +115,11 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"code": 200, "data": {}})
 
         async with serve(handler) as base:
-            api = NetEaseAPI(ncm_api_base=base, cookie="MUSIC_U=old")
+            api = NetEaseAPI(ncm_api_base=base, cookie=fake_cookie("old"))
             self.addAsyncCleanup(api.close)
             task = asyncio.create_task(api.probe_login(force=True))
             await asyncio.wait_for(entered.wait(), 2)
-            api.set_cookie("MUSIC_U=new")
+            api.set_cookie(fake_cookie("new"))
             api.account = auth.AccountState(login_valid=True, uid="new")
             release.set()
             self.assertFalse(await task)
@@ -137,7 +143,7 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
             return web.json_response({"code": 400})
 
         async with serve(handler) as base:
-            api = NetEaseAPI(ncm_api_base=base, cookie="MUSIC_U=valid")
+            api = NetEaseAPI(ncm_api_base=base, cookie=fake_cookie("valid"))
             self.addAsyncCleanup(api.close)
             self.assertTrue(await api.probe_login(force=True))
             self.assertTrue(api.account.vip, "单一过期产品不能推翻账号的有效会员字段")
@@ -189,8 +195,8 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
         async with serve(handler) as inner, serve(handler) as outer:
             api = NetEaseAPI(
-                cookie="MUSIC_U=primary",
-                web_cookie="MUSIC_U=backup",
+                cookie=fake_cookie("primary"),
+                web_cookie=fake_cookie("backup"),
                 web_cookie_enabled=True,
                 meting_api="http://mirror.invalid",
             )
@@ -216,7 +222,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cookie_sent_on_direct_web_and_switches(self):
         async def handler(request):
-            self.assertIn("MUSIC_U=web-token", request.headers.get("Cookie", ""))
+            self.assertIn(fake_cookie("web-token"), request.headers.get("Cookie", ""))
             return web.json_response(
                 {
                     "data": [
@@ -231,7 +237,7 @@ class PlaybackTests(unittest.IsolatedAsyncioTestCase):
 
         async with serve(handler) as base:
             api = NetEaseAPI(
-                web_cookie="MUSIC_U=web-token",
+                web_cookie=fake_cookie("web-token"),
                 web_cookie_enabled=True,
                 meting_enabled=False,
                 outer_enabled=False,

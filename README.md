@@ -2,7 +2,7 @@
 
 # Astrbot Seio娘的音乐库
 
-[![Release](https://img.shields.io/badge/release-v1.5.3-e65b71)](https://github.com/TZYCeng/astrbot_plugin_tzyc_music/releases/tag/v1.5.3)
+[![Release](https://img.shields.io/badge/release-v1.6.0-e65b71)](https://github.com/TZYCeng/astrbot_plugin_tzyc_music/releases/tag/v1.6.0)
 [![AstrBot](https://img.shields.io/badge/AstrBot-4.9%2B-6566c9)](https://github.com/AstrBotDevs/AstrBot)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab)](https://www.python.org/)
 [![MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-red.svg)](LICENSE)
@@ -20,6 +20,12 @@ https://github.com/TZYCeng/astrbot_plugin_tzyc_music
 ```
 
 **从旧版升级？** 直接更新即可。v1.5.3 换了名字和图标，保留原插件标识 `astrbot_plugin_ncm_player`、数据目录和管理指令。无需卸载、清空配置或同时安装两个版本。
+
+### 从旧版升级到 v1.6.0
+
+升级前先停止插件，在账号安全设置中撤销旧会话，并清理旧配置和备份里的明文登录信息。旧明文登录文件不会自动转换，升级后需要重新登录。未配置可用的独立密钥文件时，扫码或短信登录只在本次运行中有效。
+
+网页音源与网页账号分开配置。插件不再从配置读取明文登录信息，具体步骤见[升级与部署](docs/CONFIGURATION.md#升级与部署)。请勿把登录信息、二维码或密钥贴到聊天、日志和工单中。
 
 ## 在聊天里点歌
 
@@ -56,9 +62,9 @@ https://github.com/TZYCeng/astrbot_plugin_tzyc_music
 | --- | --- |
 | `/网易云登录` | 管理员私聊扫码登录。 |
 | `/网易云验证码登录` | 管理员私聊发送此命令，不带手机号或验证码，再按提示操作。 |
-| `/网易云诊断` | 管理员私聊查看账号复核、服务状态和最近一次点歌的回退原因。 |
-| `/网易云退出登录` | 清除本地扫码或短信登录；手动网页 Cookie 需在配置页关闭或删除。 |
-| `/网易云清理缓存` | 清理临时文件和选单，保留正在使用的音频和当前二维码。 |
+| `/网易云诊断` | 管理员私聊查看账号可用状态、服务状态、退出码及最近任务的投递结果、错误分类和耗时，不显示身份明细。 |
+| `/网易云退出登录` | 清除本地扫码或短信登录；网页账号须单独关闭并重载，挂载文件由部署者管理。 |
+| `/网易云清理缓存` | 清理临时文件和选单，保留在用的音频和图片；新登录二维码仅在内存处理。 |
 | `/网易云删除API`、`/网易云重装API` | 管理插件托管的内置服务，同时保存内置开关。 |
 
 音频按配置尝试 API 账号、独立网页账号或网页接口、Meting 和官方外链。可选标准、较高、极高、无损、Hi-Res、母带六档；实际可用内容与音质取决于来源、账号授权及协议端支持。请只使用有权访问和分享的内容。
@@ -69,16 +75,16 @@ https://github.com/TZYCeng/astrbot_plugin_tzyc_music
 
 ## 开发与版本
 
-v1.5.3 重点修复选歌互相干扰、旧登录写回、音频分段误判和纯卡片仍依赖下载等问题。多曲库和主题自定义仍在规划中，详见 [更新日志](CHANGELOG.md)。
+v1.6.0 为长期运行增加总时限、并发控制、缓存清扫和内置 API 退出监控。默认每 60 秒每人可点歌 10 次、每群 40 次；回复已发选单不重复扣次。单次任务默认 55 秒，直接点歌换源也不重置计时。详见[长期运行与限流](docs/CONFIGURATION.md#长期运行与限流v160)和[更新日志](CHANGELOG.md)。
 
 ```bash
 python -m pip install -r requirements.txt ruff
 python -m ruff check .
 python -m ruff format --check .
-python -m unittest discover -s tests -t . -v
+python scripts/check_offline.py
 ```
 
-常规测试用本机 HTTP 服务和宿主替身，不要求真实账号。只有显式设置 `NCM_RELEASE_SMOKE=1` 时才会下载并执行上游服务做生命周期冒烟测试。
+GitHub Actions 在 Linux、Windows、macOS 运行离线回归。标准入口使用本机 HTTP 服务和宿主替身，仅输出通过、失败、跳过计数，不需要真实账号。真实 Release 生命周期测试仅限单独授权的手动流程。
 
 ## 许可与第三方声明
 

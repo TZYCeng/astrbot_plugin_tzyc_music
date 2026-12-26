@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, mock_open, patch
 
 from aiohttp import web
 
-from .support import api_module, auth, serve
+from .support import api_module, auth, fake_cookie, serve
 
 NetEaseAPI = api_module.NetEaseAPI
 SearchError = api_module.SearchError
@@ -86,7 +86,7 @@ class AuthRequestRegressionTests(unittest.IsolatedAsyncioTestCase):
             return web.Response(status=307, headers={"Location": base + "/sink"})
 
         async with serve(handler) as base:
-            api = NetEaseAPI(ncm_api_base=base, cookie="MUSIC_U=fixture")
+            api = NetEaseAPI(ncm_api_base=base, cookie=fake_cookie("fixture"))
             self.addAsyncCleanup(api.close)
             with self.assertRaisesRegex(RuntimeError, "重定向"):
                 await api._api_request("/login/status")
@@ -97,7 +97,9 @@ class AuthRequestRegressionTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await api.login_cellphone("13800000000", "1234")
             with self.assertRaisesRegex(RuntimeError, "重定向"):
-                await api._get(base + "/private", auth=True, cookie="MUSIC_U=fixture")
+                await api._get(
+                    base + "/private", auth=True, cookie=fake_cookie("fixture")
+                )
             self.assertEqual(hits, [])
 
 
@@ -110,7 +112,7 @@ class AccountProbeRegressionTests(unittest.IsolatedAsyncioTestCase):
             return web.Response(status=503)
 
         async with serve(status) as first, serve(unavailable) as second:
-            api = NetEaseAPI(cookie="MUSIC_U=fixture")
+            api = NetEaseAPI(cookie=fake_cookie("fixture"))
             self.addAsyncCleanup(api.close)
             api.set_api_sources([("状态服务", first), ("故障服务", second)])
             api.account = auth.AccountState(
@@ -141,7 +143,7 @@ class AccountProbeRegressionTests(unittest.IsolatedAsyncioTestCase):
             return web.Response(status=503)
 
         async with serve(rejected) as first, serve(unavailable) as second:
-            api = NetEaseAPI(cookie="MUSIC_U=fixture")
+            api = NetEaseAPI(cookie=fake_cookie("fixture"))
             self.addAsyncCleanup(api.close)
             api.set_api_sources([("拒绝服务", first), ("故障服务", second)])
             api.account = auth.AccountState(
@@ -160,7 +162,7 @@ class AccountProbeRegressionTests(unittest.IsolatedAsyncioTestCase):
             return web.Response(status=503)
 
         async with serve(unavailable) as first, serve(unavailable) as second:
-            api = NetEaseAPI(cookie="MUSIC_U=fixture")
+            api = NetEaseAPI(cookie=fake_cookie("fixture"))
             self.addAsyncCleanup(api.close)
             api.set_api_sources([("故障一", first), ("故障二", second)])
             api.account = auth.AccountState(

@@ -1,6 +1,9 @@
 """离线验证登录的任务归属、迟到响应、截止时间及私聊边界。"""
 
 import asyncio
+import base64
+import importlib
+import json
 import os
 import tempfile
 import unittest
@@ -8,7 +11,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from .support import Config, Event, StarTools, auth, main_module
+from .support import (
+    Config,
+    Event,
+    StarTools,
+    auth,
+    ephemeral_key_file,
+    fake_cookie,
+    main_module,
+)
 
 
 async def collect(command):
@@ -52,13 +63,17 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(tmp.cleanup)
         with patch.object(StarTools, "get_data_dir", return_value=Path(tmp.name)):
             self.plugin = main_module.NcmPlayerPlugin(
-                None, Config(ncm_api_base="http://127.0.0.1:1")
+                None,
+                Config(
+                    ncm_cookie_key_file=ephemeral_key_file(Path(tmp.name)),
+                    ncm_api_base="http://127.0.0.1:1",
+                ),
             )
         self.addAsyncCleanup(self.plugin.terminate)
         self.event = Event()
         self.event.message_str = "/网易云验证码登录"
         self.candidate = SimpleNamespace(
-            cookie="MUSIC_U=fixture",
+            cookie=auth.Cookie(fake_cookie("fixture")),
             account=auth.AccountState(login_valid=True, uid="fixture"),
             probe_login=AsyncMock(return_value=True),
             close=AsyncMock(),
@@ -106,7 +121,7 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         release.set()
         self.assertIn("取消", await asyncio.wait_for(task, 1))
         self.assertEqual(p.cookie_file.read_text(), "new-instance")
-        self.assertEqual(p.api.cookie, "")
+        self.assertFalse(p.api.cookie)
         self.assertIn("关闭", await collect(p.cmd_login(self.event)))
 
     async def test_logout_after_unload_preserves_new_instance_login(self):
@@ -150,8 +165,8 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
 
     async def _start_sms_with_previous_login(self):
         p, waiter = self.plugin, Waiter()
-        p.api.set_cookie("MUSIC_U=previous")
-        p.cookie_file.write_text(p.api.cookie)
+        p.api.set_cookie(fake_cookie("previous"))
+        self.assertTrue(p.login_store.commit(p.api.cookie, lambda: True))
         p.api.send_captcha = AsyncMock()
         with patch.object(main_module, "session_waiter", waiter):
             task = asyncio.create_task(collect(p.cmd_captcha_login(self.event)))
@@ -168,7 +183,7 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(waiter.done.done())
         self.assertIsNone(p._login_task)
         self.assertFalse(p.cookie_file.exists())
-        self.assertEqual(p.api.cookie, "")
+        self.assertFalse(p.api.cookie)
 
     async def test_sms_logout_requires_same_private_admin(self):
         p = self.plugin
@@ -186,8 +201,8 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(waiter.done.done())
         await waiter.reply("取消")
         await asyncio.wait_for(task, 1)
-        self.assertEqual(p.cookie_file.read_text(), "MUSIC_U=previous")
-        self.assertEqual(p.api.cookie, "MUSIC_U=previous")
+        self.assertEqual(p.login_store.load(), auth.Cookie(fake_cookie("previous")))
+        self.assertEqual(p.api.cookie, auth.Cookie(fake_cookie("previous")))
 
     async def test_sms_maintenance_commands_prompt_to_cancel_first(self):
         p = self.plugin
@@ -201,7 +216,7 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await waiter.reply("取消")
         await asyncio.wait_for(task, 1)
         p._manage_api.assert_not_awaited()
-        self.assertEqual(p.cookie_file.read_text(), "MUSIC_U=previous")
+        self.assertEqual(p.login_store.load(), auth.Cookie(fake_cookie("previous")))
 
     async def test_sms_logout_during_code_check_discards_late_success(self):
         p, entered = self.plugin, asyncio.Event()
@@ -224,7 +239,7 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(pending, 1)
         p._verify_login.assert_not_awaited()
         self.assertFalse(p.cookie_file.exists())
-        self.assertEqual(p.api.cookie, "")
+        self.assertFalse(p.api.cookie)
         self.assertIsNone(p._login_task)
 
     async def test_host_cancellation_propagates_and_releases_waiter(self):
@@ -243,8 +258,9 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         p = self.plugin
         existing = p.data_dir / "ncm_cookie_collision.tmp"
         existing.write_text("other-writer")
-        with patch.object(
-            main_module.uuid, "uuid4", return_value=SimpleNamespace(hex="collision")
+        with patch(
+            "_ncm_test_plugin.core.credentials.NamedTemporaryFile",
+            side_effect=FileExistsError,
         ):
             result = await p._save_login(
                 self.candidate.cookie, self.candidate, 0, "扫码"
@@ -265,7 +281,9 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
                 return True  # 迟到成功不能恢复提交资格。
 
         async def flow(event, generation):
-            return await p._verify_login("MUSIC_U=fixture", "local", generation, "扫码")
+            return await p._verify_login(
+                fake_cookie("fixture"), "local", generation, "扫码"
+            )
 
         self.candidate.probe_login = probe
         p._login_flow = flow
@@ -320,10 +338,10 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(waiter.ready.wait(), 1)
             await waiter.reply("13800000000")
             await waiter.reply("1234")
-            self.assertIn("复核成功", await asyncio.wait_for(task, 1))
+            self.assertIn("登录成功", await asyncio.wait_for(task, 1))
         self.candidate.probe_login.assert_awaited_once_with(force=True)
         self.candidate.close.assert_awaited_once()
-        self.assertEqual(p.cookie_file.read_text(), self.candidate.cookie)
+        self.assertEqual(p.login_store.load(), self.candidate.cookie)
         if os.name == "posix":
             self.assertEqual(p.cookie_file.stat().st_mode & 0o777, 0o600)
 
@@ -331,11 +349,18 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         p = self.plugin
         self.assertEqual(p._LOGIN_TIMEOUT, 180)
         p._LOGIN_TIMEOUT = 0.1
-        p.api.qr_key = AsyncMock(return_value="key")
-        p.api.qr_create = AsyncMock(return_value="data:image/png;base64,QQ==")
+        p.api.qr_key = AsyncMock(return_value=auth.LoginValue(os.urandom(16).hex()))
+        payload = os.urandom(24)
+        p.api.qr_create = AsyncMock(
+            return_value=auth.LoginValue(
+                "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+            )
+        )
         blocked = asyncio.Event()
 
         async def check(*args, **kwargs):
+            self.assertIsInstance(args[0], auth.LoginValue)
+            self.assertFalse(list(p.cache_dir.iterdir()))
             blocked.set()
             await asyncio.Event().wait()
 
@@ -345,7 +370,6 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(blocked.is_set())
         self.assertIn("超时", result)
         self.assertIsNone(p._login_task)
-        self.assertIsNone(p._active_qr_path)
         self.assertFalse(list(p.cache_dir.iterdir()))
 
     async def test_failed_probe_and_expiry_before_replace_preserve_previous(self):
@@ -362,4 +386,104 @@ class LoginLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("超时", result)
         self.assertEqual(p.cookie_file.read_text(), "previous")
         self.assertFalse(list(p.data_dir.glob("*.tmp")))
-        self.assertEqual(p.api.cookie, "")
+        self.assertFalse(p.api.cookie)
+
+
+class OfflineBoundaryTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.credentials = importlib.import_module(main_module.LoginStore.__module__)
+        self.path = Mock(spec=Path)
+        self.path.exists.return_value = True
+        self.path.is_symlink.return_value = False
+        self.cookie = auth.Cookie(fake_cookie(os.urandom(16).hex()))
+
+    def test_default_and_business_endpoints(self):
+        root = Path(__file__).resolve().parents[1]
+        schema = json.loads((root / "_conf_schema.json").read_text(encoding="utf-8"))
+        endpoints = ["http_proxy", "ncm_api_base", "ncm_api_embedded_mirror"]
+        for value in [
+            *(schema[key]["default"] for key in endpoints),
+            *schema["ncm_api_github_accelerators"]["default"],
+        ]:
+            self.assertEqual(main_module.public_endpoint(value), value)
+        base = "https://example.org/music"
+        for value in (
+            schema["meting_api"]["default"],
+            base + "?server=netease&type=url&id=1&br=320&level=high",
+            base + "?source=music&platform=web&format=json&quality=high",
+        ):
+            self.assertEqual(main_module.public_endpoint(value, query=True), value)
+        for bad in (
+            False,
+            [],
+            "http://host:0",
+            "http://host:",
+            base + "#",
+            base + "?x=1",
+        ):
+            with self.assertRaises(ValueError):
+                main_module.public_endpoint(bad, query=True)
+        with self.assertRaises(ValueError):
+            main_module.public_endpoint(base + "?type=url")
+
+    def test_invalid_config_stops_before_storage(self):
+        for field in (
+            "meting_api",
+            "http_proxy",
+            "ncm_api_base",
+            "ncm_api_embedded_mirror",
+        ):
+            with (
+                patch.object(StarTools, "get_data_dir", return_value=Path.cwd()),
+                patch.object(main_module, "LoginStore") as store,
+                patch.object(Path, "mkdir") as mkdir,
+                self.assertRaises(ValueError),
+            ):
+                main_module.NcmPlayerPlugin(None, Config({field: "https://host:0"}))
+            store.assert_not_called()
+            mkdir.assert_not_called()
+
+    def test_legacy_and_bad_key_are_not_imported(self):
+        c = self.credentials
+        cfg = Config(ncm_web_cookie=self.cookie.as_header())
+        self.assertFalse(c.web_login(cfg))
+        self.assertNotIn("ncm_web_cookie", cfg)
+        key = c.Fernet.generate_key()
+        with patch.object(c, "_read_file", return_value=key + b"!"):
+            store = c.LoginStore(self.path, "unused")
+        self.assertFalse(store.persistent)
+        with patch.object(c, "NamedTemporaryFile") as tmp:
+            self.assertTrue(store.commit(self.cookie, lambda: True))
+            tmp.assert_not_called()
+        with patch.object(c, "_read_file", return_value=key):
+            store = c.LoginStore(self.path, "unused")
+        self.assertTrue(store.persistent)
+        raw = self.cookie.as_header().encode()
+        other = c.Fernet(c.Fernet.generate_key())
+        for data in (raw, c._FORMAT + other.encrypt(raw), c._FORMAT):
+            with patch.object(c, "_read_file", return_value=data):
+                self.assertFalse(store.load())
+        with patch.object(c, "_read_file", side_effect=PermissionError):
+            self.assertFalse(store.load())
+            self.assertFalse(c.LoginStore(self.path, "unused").persistent)
+        with patch.object(c, "NamedTemporaryFile", side_effect=PermissionError):
+            with self.assertRaises(PermissionError):
+                store.commit(self.cookie, lambda: True)
+
+    async def test_qr_requires_in_memory_component(self):
+        p = SimpleNamespace(_login_base="", _login_current=lambda _: True, api=Mock())
+        p.api.qr_key = AsyncMock(return_value=auth.LoginValue(os.urandom(16).hex()))
+        payload = os.urandom(24)
+        p.api.qr_create = AsyncMock(
+            return_value=auth.LoginValue(
+                "data:image/png;base64," + base64.b64encode(payload).decode("ascii")
+            )
+        )
+        p.api.qr_check = AsyncMock()
+        for component in (object(), Mock(fromBytes=Mock(return_value=None))):
+            event = Event()
+            with patch.object(main_module, "Image", component):
+                result = await main_module.NcmPlayerPlugin._login_flow(p, event, 0)
+            self.assertIn("失败", result)
+            self.assertFalse(event.messages)
+            p.api.qr_check.assert_not_awaited()

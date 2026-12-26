@@ -6,15 +6,33 @@
 - render_comment:   热评卡片
 """
 
+from __future__ import annotations
+
 import glob
 import uuid
+from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from astrbot.api import logger
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
+from .errors import error_code
 from .ncm_api import Comment, Song
+
+if TYPE_CHECKING:
+    from .cache import FileCache
+
+# 与下载字节上限分开：压缩图片、无宽字符、手动配置都可能放大渲染成本。
+_MAX_IMAGE_PIXELS = 4 * 1024 * 1024
+_MAX_IMAGE_SIDE = 8192
+_MAX_CANVAS_PIXELS = 2_000_000
+_MAX_SELECTION_ROWS = 10
+_MAX_LINE_CHARS = 256
+_MAX_COMMENT_CHARS = 1024
+_MAX_COMMENT_LINES = 24
+_RESAMPLING = getattr(Image, "Resampling", Image)  # Pillow < 9.1
 
 # 配色：浅色磨砂系
 ACCENT = (225, 45, 60)  # 网易云红
@@ -26,7 +44,7 @@ INK = (26, 26, 31)  # 主文字
 GRAY = (122, 127, 138)  # 次要文字
 LIGHT_GRAY = (165, 170, 180)
 
-_FONT_CANDIDATES = [
+_FONT_CANDIDATES = (
     "/usr/share/fonts/**/NotoSansCJK*Regular*.ttc",
     "/usr/share/fonts/**/NotoSansSC*.otf",
     "/usr/share/fonts/**/NotoSansCJK*.ttc",
@@ -38,21 +56,19 @@ _FONT_CANDIDATES = [
     "/System/Library/Fonts/PingFang.ttc",
     "C:/Windows/Fonts/msyh.ttc",
     "C:/Windows/Fonts/simhei.ttf",
-]
-_BOLD_CANDIDATES = [
+)
+_BOLD_CANDIDATES = (
     "/usr/share/fonts/**/NotoSansCJK*Bold*.ttc",
     "/usr/share/fonts/**/NotoSansSC*Bold*.otf",
     "/usr/share/fonts/**/wqy*.ttc",
     "/usr/share/fonts/**/SourceHan*Bold*.otf",
     "C:/Windows/Fonts/msyhbd.ttc",
     "C:/Windows/Fonts/simhei.ttf",
-]
-
-_font_path: str | None = None
-_bold_path: str | None = None
+)
 
 
-def _find_font(candidates: list[str]) -> str | None:
+@lru_cache(maxsize=2)
+def _find_font(candidates: tuple[str, ...]) -> str | None:
     for pattern in candidates:
         hits = sorted(glob.glob(pattern, recursive=True))
         if hits:
@@ -60,45 +76,69 @@ def _find_font(candidates: list[str]) -> str | None:
     return None
 
 
-def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    global _font_path, _bold_path
-    if _font_path is None:
-        _font_path = _find_font(_FONT_CANDIDATES)
-    if _bold_path is None:
-        _bold_path = _find_font(_BOLD_CANDIDATES) or _font_path
-    path = _bold_path if bold else _font_path
+def _load_font(
+    size: int, bold: bool = False
+) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    # 只缓存查找结果（含未安装），不同线程不共用 FreeType 字体对象。
+    path = _find_font(_BOLD_CANDIDATES) if bold else None
+    path = path or _find_font(_FONT_CANDIDATES)
     if path:
         try:
             return ImageFont.truetype(path, size)
         except Exception as e:
-            logger.warning(f"[ncm_player] 加载字体失败 {path}: {e}")
+            logger.warning(f"[ncm_player] 加载字体失败: {error_code(e)}")
     return ImageFont.load_default()
 
 
+def _font_text(text: str, font) -> str:
+    # 旧 Pillow 无系统字体时的位图默认字体只支持 Latin-1。
+    if isinstance(font, ImageFont.ImageFont):
+        return text.encode("latin-1", "replace").decode("latin-1")
+    return text
+
+
+def _fit_prefix(draw, text: str, font, max_w: int, suffix: str = "") -> int:
+    """二分寻找可放下的前缀，避免按字符反复测量整段文本。"""
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if draw.textlength(text[:mid] + suffix, font=font) <= max_w:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
 def _ellipsize(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> str:
-    if draw.textlength(text, font=font) <= max_w:
+    truncated = len(text) > _MAX_LINE_CHARS
+    text = text[:_MAX_LINE_CHARS].replace("\n", " ").replace("\r", " ")
+    text = _font_text(text, font)
+    if not truncated and draw.textlength(text, font=font) <= max_w:
         return text
-    while text and draw.textlength(text + "…", font=font) > max_w:
-        text = text[:-1]
-    return text + "…"
+    suffix = _font_text("…", font)
+    return text[: _fit_prefix(draw, text, font, max_w, suffix)] + suffix
 
 
 def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_w: int) -> list[str]:
-    """按像素宽度折行"""
-    lines, cur = [], ""
-    for ch in text:
-        if ch == "\n" or draw.textlength(cur + ch, font=font) > max_w:
-            if cur:
-                lines.append(cur)
-            cur = "" if ch == "\n" else ch
-        else:
-            cur += ch
-    if cur:
-        lines.append(cur)
+    """按像素折行，零宽字符及大量换行也受字符和行数双重限制。"""
+    if len(text) > _MAX_COMMENT_CHARS:
+        text = text[: _MAX_COMMENT_CHARS - 1] + "…"
+    lines = []
+    for paragraph in _font_text(text, font).splitlines():
+        while paragraph:
+            if len(lines) >= _MAX_COMMENT_LINES:
+                lines[-1] = _ellipsize(draw, lines[-1] + "…", font, max_w)
+                return lines
+            chunk = paragraph[:_MAX_LINE_CHARS]
+            n = max(1, _fit_prefix(draw, chunk, font, max_w))
+            lines.append(chunk[:n])
+            paragraph = paragraph[n:]
     return lines
 
 
 def _v_gradient(w: int, h: int, top, bottom) -> Image.Image:
+    if w * h > _MAX_CANVAS_PIXELS:
+        raise ValueError("渲染画布超出像素上限")
     base = Image.new("RGB", (1, h))
     for y in range(h):
         t = y / max(1, h - 1)
@@ -113,8 +153,17 @@ def _load_square(
 ) -> Image.Image:
     if img_bytes:
         try:
-            img = Image.open(BytesIO(img_bytes)).convert("RGB")
-            return ImageOps.fit(img, (size, size), Image.LANCZOS)
+            with Image.open(
+                BytesIO(img_bytes), formats=("JPEG", "PNG", "WEBP", "GIF")
+            ) as img:
+                # 先检查头部，再触发解码；只读首帧，不修改宿主的 MAX_IMAGE_PIXELS。
+                if (
+                    max(img.size) <= _MAX_IMAGE_SIDE
+                    and img.width * img.height <= _MAX_IMAGE_PIXELS
+                ):
+                    img.draft("RGB", (size, size))
+                    with img.convert("RGB") as rgb:
+                        return ImageOps.fit(rgb, (size, size), _RESAMPLING.LANCZOS)
         except Exception:
             pass
     return Image.new("RGB", (size, size), fallback)
@@ -146,7 +195,7 @@ def _make_disc(
     for t0, t1, color in bands:
         y0, y1 = int(big * t0), int(big * t1)
         sd.rectangle((0, y0, big, y1), fill=color)
-    sheen = sheen.rotate(32, resample=Image.BICUBIC, expand=False)
+    sheen = sheen.rotate(32, resample=_RESAMPLING.BICUBIC, expand=False)
     left = (big - S) // 2
     sheen = sheen.crop((left, left, left + S, left + S))
     disc = Image.alpha_composite(disc, sheen)
@@ -162,7 +211,9 @@ def _make_disc(
     # 折射放大：取略小的中心区域放大，模拟凸透镜效果
     mag = int(hub_d * 0.78)
     m0 = int(cx - mag / 2)
-    hub = base.crop((m0, m0, m0 + mag, m0 + mag)).resize((hub_d, hub_d), Image.LANCZOS)
+    hub = base.crop((m0, m0, m0 + mag, m0 + mag)).resize(
+        (hub_d, hub_d), _RESAMPLING.LANCZOS
+    )
     hub = hub.filter(ImageFilter.GaussianBlur(max(2, S // 60))).convert("RGBA")
     # 玻璃提亮层（轻薄半透明白，保留封面透出的颜色）
     hub = Image.alpha_composite(
@@ -257,28 +308,25 @@ def _paste_shadow(
 
 
 class CardRenderer:
-    def __init__(self, out_dir: Path):
+    def __init__(self, out_dir: Path, cache: FileCache | None = None):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.cache = cache
 
     def _save(self, img: Image.Image, prefix: str) -> str:
-        """保存渲染图。文件名带随机串：多人同时点歌不再互相覆盖；
-        同类图片只保留最新的 12 张，旧的自动清理，避免 cache 无限膨胀。"""
-        path = self.out_dir / f"{prefix}_{uuid.uuid4().hex[:8]}.png"
-        img.convert("RGB").save(path, "PNG")
+        """写入前登记，成功后由 RenderPool 持有至发送结束。"""
+        path = self.out_dir / f"{prefix}_{uuid.uuid4().hex}.png"
+        if self.cache is not None:
+            self.cache.pin(path)
         try:
-            files = sorted(
-                self.out_dir.glob(f"{prefix}_*.png"),
-                key=lambda p: p.stat().st_mtime,
-                reverse=True,
-            )
-            for old in files[12:]:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
-        except OSError:
-            pass
+            with img.convert("RGB") as rgb:
+                rgb.save(path, "PNG")
+        except BaseException:
+            if self.cache is not None:
+                self.cache.discard(path)
+            else:
+                path.unlink(missing_ok=True)
+            raise
         return str(path)
 
     # ---------- 选歌列表 ----------
@@ -286,6 +334,7 @@ class CardRenderer:
     def render_selection(
         self, songs: list[Song], covers: list[bytes | None], keyword: str
     ) -> str:
+        songs = songs[:_MAX_SELECTION_ROWS]
         W, header_h, row_h, pad = 780, 96, 116, 22
         footer_h = 62
         H = header_h + row_h * len(songs) + footer_h + pad
@@ -303,7 +352,10 @@ class CardRenderer:
         draw.text(
             (pad + 22, 51),
             _ellipsize(
-                draw, f"Astrbot Seio娘的音乐库 · {keyword}", f_title, W - pad * 2 - 40
+                draw,
+                f"Astrbot Seio娘的音乐库 · {keyword[:_MAX_LINE_CHARS]}",
+                f_title,
+                W - pad * 2 - 40,
             ),
             font=f_title,
             fill=INK,
@@ -339,7 +391,9 @@ class CardRenderer:
                 font=f_name,
                 fill=INK,
             )
-            sub = f"{song.artists} · {song.album}" if song.album else song.artists
+            sub = song.artists[:_MAX_LINE_CHARS]
+            if song.album:
+                sub += " · " + song.album[:_MAX_LINE_CHARS]
             draw.text(
                 (tx, y + 72),
                 _ellipsize(draw, sub, f_sub, max_tw),
@@ -348,7 +402,7 @@ class CardRenderer:
             )
             draw.text(
                 (W - pad - 18, y + row_h // 2),
-                song.duration_str,
+                _ellipsize(draw, song.duration_str, f_dur, 72),
                 font=f_dur,
                 fill=LIGHT_GRAY,
                 anchor="rm",
@@ -356,7 +410,7 @@ class CardRenderer:
 
         draw.text(
             (W // 2, H - footer_h // 2 - 2),
-            "回复序号点歌，例如：1",
+            _font_text("回复序号点歌，例如：1", f_sub),
             font=f_sub,
             fill=LIGHT_GRAY,
             anchor="mm",
@@ -404,7 +458,9 @@ class CardRenderer:
             font=f_sub,
             fill=GRAY,
         )
-        meta = " · ".join(x for x in [song.album, song.duration_str] if x)
+        meta = " · ".join(
+            x[:_MAX_LINE_CHARS] for x in (song.album, song.duration_str) if x
+        )
         draw.text(
             (tx, pad + 164),
             _ellipsize(draw, meta, f_meta, max_tw),
@@ -412,6 +468,7 @@ class CardRenderer:
             fill=LIGHT_GRAY,
         )
         # 音质 / VIP 胶囊
+        quality = quality[:_MAX_LINE_CHARS]
         if vip == "ok":
             tag, tag_color = f"VIP · {quality}", ACCENT  # VIP 账号下载：红框
         elif vip == "mirror":
@@ -433,7 +490,7 @@ class CardRenderer:
         # 品牌角标
         draw.text(
             (W - pad, H - pad + 4),
-            "Astrbot Seio娘的音乐库",
+            _font_text("Astrbot Seio娘的音乐库", f_brand),
             font=f_brand,
             fill=LIGHT_GRAY,
             anchor="rs",
@@ -504,14 +561,16 @@ class CardRenderer:
         )
         draw.text(
             (pad + 6 + av_size + 14, y + 38),
-            _ellipsize(draw, f"网易云热评 · 《{song.name}》", f_brand, 420),
+            _ellipsize(
+                draw, f"网易云热评 · 《{song.name[:_MAX_LINE_CHARS]}》", f_brand, 420
+            ),
             font=f_brand,
             fill=LIGHT_GRAY,
         )
         if comment.liked_count:
             draw.text(
                 (W - pad - 6, y + av_size // 2),
-                f"{comment.liked_count} 赞",
+                _ellipsize(draw, f"{comment.liked_count} 赞", f_sub, 160),
                 font=f_sub,
                 fill=ACCENT,
                 anchor="rm",

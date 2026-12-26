@@ -2,6 +2,6 @@ name: astrbot_plugin_ncm_player
 display_name: Astrbot Seio娘的音乐库
 desc: 在聊天里搜歌、选歌、分享音乐。支持网易云音乐、语音与文件投递、原生音乐卡、CD 风格歌单、热评和歌词，可选内置或自部署 API。
 short_desc: 把歌名发给 Seio娘，选一首歌分享给大家。
-version: v1.5.3
+version: v1.6.0
 author: TZYCENG
 repo: https://github.com/TZYCeng/astrbot_plugin_tzyc_music

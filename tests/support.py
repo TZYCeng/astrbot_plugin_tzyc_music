@@ -6,8 +6,25 @@ import sys
 import types
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlencode
 
 from aiohttp import web
+from cryptography.fernet import Fernet
+
+
+def fake_cookie(label: str, name: str = "MUSIC_U") -> str:
+    """只用短标签合成本地 HTTP 夹具，禁止读取外部账号。"""
+    return "=".join((name, label))
+
+
+def fake_query() -> str:
+    return "?" + urlencode({"test_marker": "secret"})
+
+
+def ephemeral_key_file(directory: Path) -> str:
+    path = directory / "ephemeral.key"
+    path.write_bytes(Fernet.generate_key())
+    return str(path)
 
 
 def _module(name, **attrs):
@@ -35,6 +52,7 @@ class Component:
         return cls(value)
 
     fromURL = fromFileSystem
+    fromBytes = fromFileSystem
 
 
 class Event:

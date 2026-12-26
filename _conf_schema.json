@@ -13,7 +13,7 @@
     },
     "ncm_api_embedded_mirror": {
         "description": "兼容旧版：优先 GitHub 加速前缀",
-        "hint": "仅在 GitHub 加速开启时生效，优先于下方地址列表。失败后仍尝试其他加速站和官方地址；留空使用下方列表",
+        "hint": "兼容旧配置的优先加速前缀，限制同加速站列表。仅加速开启时使用，失败后继续轮换。",
         "type": "string",
         "default": ""
     },
@@ -25,13 +25,13 @@
     },
     "ncm_api_github_accelerators": {
         "description": "GitHub 加速地址列表",
-        "hint": "按顺序填写支持“前缀/GitHub完整URL”的服务，如 https://ghfast.top/。站点可用性可能变化，可自行增删。所有来源均校验固定版本 SHA-256",
+        "hint": "按顺序填写可信 HTTP(S) 下载加速前缀，不含用户信息、查询参数和片段。非法地址会导致初始化失败。所有来源均校验固定版本摘要。",
         "type": "list",
         "default": ["https://ghfast.top/", "https://gh-proxy.com/"]
     },
     "ncm_api_log_output": {
         "description": "转发 API 输出到 AstrBot 日志",
-        "hint": "默认关闭。开启后将内置 API 的 stdout/stderr 经常见敏感字段脱敏后转发到 AstrBot；启动失败时管理员可私聊发送 /网易云诊断 查看近期输出。修改后重载插件",
+        "hint": "默认关闭。开启后将内置 API 的 stdout/stderr 只按白名单转发固定事件标签，不转发原文；启动失败或异常退出时管理员可私聊发送 /网易云诊断 查看近期输出。修改后重载插件",
         "type": "bool",
         "default": false
     },
@@ -43,7 +43,7 @@
     },
     "ncm_api_base": {
         "description": "外部 NeteaseCloudMusicApi 服务地址（可选）",
-        "hint": "自己部署的 API 根地址，如 http://127.0.0.1:3000。启用外部服务后参与回退；留空表示不使用。部署见 https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced",
+        "hint": "可信 HTTP(S) 最终根地址，留空不使用。禁止用户信息、查询参数和片段；非法地址会导致初始化失败。",
         "type": "string",
         "default": ""
     },
@@ -55,13 +55,19 @@
     },
     "ncm_web_cookie_enabled": {
         "description": "启用手动网页 Cookie",
-        "hint": "使用下方 Cookie 作为独立备用账号，无需扫码。API 账号无法获取完整歌曲时再尝试它；同时需要启用官方网页音源。修改后重载插件",
+        "hint": "从下方指定的挂载文件读取独立备用账号。需同时启用官方网页音源。仅使用可信 API，修改后重载插件。",
         "type": "bool",
         "default": false
     },
-    "ncm_web_cookie": {
-        "description": "网易云网页 Cookie",
-        "hint": "从已登录的 music.163.com 网页复制含 MUSIC_U 的 Cookie，仅在可信部署使用。账号复核和取流可能将其交给已启用的内置或外部 API；请勿使用不可信的公共 API，也不要把 Cookie 发到聊天或日志。",
+    "ncm_web_cookie_file": {
+        "description": "网页账号凭据文件路径",
+        "hint": "仅填运行账号可读的独立挂载文件绝对路径，不填原文。旧明文字段已忽略，须手动清理历史副本。不可用时不加载；仅使用可信 API。",
+        "type": "string",
+        "default": ""
+    },
+    "ncm_cookie_key_file": {
+        "description": "登录加密密钥文件路径（可选）",
+        "hint": "仅填独立挂载的 Fernet 密钥文件绝对路径，勿填密钥原文。无有效密钥时扫码或短信登录仅在内存有效；旧明文或无法解密的存档不导入。加密写入失败不会提交新登录。",
         "type": "string",
         "default": ""
     },
@@ -79,7 +85,7 @@
     },
     "meting_api": {
         "description": "Meting 镜像地址",
-        "hint": "官方接口失效时的备用音频来源（音质不可控）。默认公共镜像，可换成自建 MetingAPI；留空则禁用",
+        "hint": "可信 HTTP(S) 地址，留空禁用。禁止用户信息、片段和认证参数；仅允许公开参数：type、server、id、source、platform、format、quality、br、level。非法地址会导致初始化失败。",
         "type": "string",
         "default": "https://api.qijieya.cn/meting/"
     },
@@ -159,6 +165,78 @@
         "type": "bool",
         "default": true
     },
+    "task_timeout": {
+        "description": "单次点歌总时限（秒）",
+        "hint": "1–1800。直接点歌从搜索到发送和附加内容共用总时限，包括排队及换源。选单和回复序号分开计时。建议略短于宿主的工具超时",
+        "type": "int",
+        "default": 55
+    },
+    "maintenance_timeout": {
+        "description": "内置 API 初始化与维护总时限（秒）",
+        "hint": "1–7200。每次启动、删除或重装操作的独立上限，包括多次下载、启动和账号复核；安全回收进程、文件可能额外耗时",
+        "type": "int",
+        "default": 600
+    },
+    "max_tasks": {
+        "description": "同时处理的点歌任务上限",
+        "hint": "1–128。搜索、选歌播放、直接点歌合计，满载时提示稍后重试。等待用户回复不占任务名额",
+        "type": "int",
+        "default": 16
+    },
+    "download_concurrency": {
+        "description": "媒体下载并发上限",
+        "hint": "1–16。所有用户的音频、直链探测、封面图和头像共享；排队计入点歌总时限",
+        "type": "int",
+        "default": 3
+    },
+    "render_workers": {
+        "description": "图片渲染线程数",
+        "hint": "1–8。选单、播放卡和热评使用专用线程池，低内存环境建议 1",
+        "type": "int",
+        "default": 2
+    },
+    "image_max_mb": {
+        "description": "单张图片下载上限（MiB）",
+        "hint": "1–16。封面、头像超过上限或格式不支持时使用占位图，解码另有像素限制",
+        "type": "int",
+        "default": 4
+    },
+    "cache_max_mb": {
+        "description": "临时文件缓存容量（MiB）",
+        "hint": "1–65536。先清过期再淘汰最旧文件；下载、渲染、发送和协议端读取宽限期内不删除，可能临时超出目标",
+        "type": "int",
+        "default": 512
+    },
+    "cache_ttl": {
+        "description": "缓存文件有效期（秒）",
+        "hint": "1–604800。按修改时间清理，音频发送后仍保留 120 秒供协议端读取，孤儿二维码在清扫时直接删除",
+        "type": "int",
+        "default": 3600
+    },
+    "pending_limit": {
+        "description": "待选歌单数上限",
+        "hint": "1–4096。超过时先淘汰最早建立的选单并撤销其超时提醒",
+        "type": "int",
+        "default": 256
+    },
+    "rate_window": {
+        "description": "点歌限流滑动窗口（秒）",
+        "hint": "1–3600。以下用户和群聊两个配额均按最近这段时间计算；搜索或直接点歌计一次，选单回复不重复计费",
+        "type": "int",
+        "default": 60
+    },
+    "user_rate_limit": {
+        "description": "每用户窗口内点歌次数",
+        "hint": "0–1000，0 关闭用户限流。同一平台实例中私聊、不同群和所有点歌入口共享用户配额",
+        "type": "int",
+        "default": 10
+    },
+    "group_rate_limit": {
+        "description": "每群窗口内点歌次数",
+        "hint": "0–1000，0 关闭群限流。同一群内所有发起人合计，私聊不占群配额，拒绝时两级均不扣次",
+        "type": "int",
+        "default": 40
+    },
     "send_timeout": {
         "description": "单级发送超时（秒）",
         "hint": "每种发送方式的最长等待时间，超时视为失败进入下一级。注意 AstrBot 的 LLM 工具总超时默认 60 秒，此项不宜过大",
@@ -167,7 +245,7 @@
     },
     "download_timeout": {
         "description": "下载停滞超时（秒）",
-        "hint": "下载过程中超过该秒数没有新数据到达才判定失败（不是总时长限制），大文件慢速下载不会被误杀；失败会自动重试一次",
+        "hint": "下载过程中超过该秒数没有新数据到达才判定失败（不是总时长限制），失败会自动重试一次；所有尝试仍受点歌总时限约束",
         "type": "int",
         "default": 20
     },
@@ -190,7 +268,7 @@
     },
     "http_proxy": {
         "description": "HTTP 代理",
-        "hint": "访问网易云接口使用的代理，如 http://127.0.0.1:7890，不需要则留空",
+        "hint": "仅填无认证的 HTTP(S) 代理地址，不含查询参数或片段；留空不用。地址无效时初始化失败，不要输出原地址排错。",
         "type": "string",
         "default": ""
     }

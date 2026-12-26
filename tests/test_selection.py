@@ -141,7 +141,9 @@ class SelectionTests(unittest.IsolatedAsyncioTestCase):
                 late = Message("1")
                 await p.pick_by_number(late)
                 self.assertFalse(late.stopped)
-                await asyncio.wait_for(p._selection_tasks[key], 1)
+                # 限时子任务返回入口前，零秒计时器可能已执行并自行移除。
+                if timer := p._selection_tasks.get(key):
+                    await asyncio.wait_for(timer, 1)
                 self.assertTrue(old_task.cancelled())
                 self.assertFalse(p.pending)
                 self.assertFalse(p._selection_tasks)
